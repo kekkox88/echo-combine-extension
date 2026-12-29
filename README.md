@@ -3,7 +3,14 @@
 Fork of [Combine Extension](https://github.com/thenewgessiko/echo-combine-extension) v1.0.6 by kekkox88.
 It has its own extension id (`nalivy_combine`) and can live next to the official Combine.
 
-**New: Quality first: play FLAC from another provider** (setting, default ON).
+**New: Podcasts from Nalivy Podcast in Home and Search** (settings, default ON).
+
+- Home: the music home gets the Nalivy Podcast shelves (followed shows, popular shows) after the music (or before, with "Podcasts at the top of Home").
+- Search: a "Podcast" shelf with the Nalivy Podcast results (iTunes directory, or the show of an RSS URL) is added after the music results of the default tab.
+- Podcast shows and episodes are routed to Nalivy Podcast: show page, episodes, direct RSS audio, follow/unfollow. Audio providers are not asked for episodes.
+- Nalivy Podcast (extension id `nalivy_podcast`) must be installed and enabled. If it is missing or slow (4 s limit), Home and Search stay music only.
+
+**Quality first: play FLAC from another provider** (setting, default ON).
 
 - Priority Mode and Classic Mode: when the provider that answers gives lossy audio (AAC, MP3, Opus), Combine asks the other configured providers for FLAC and plays it if one has it.
 - The upgrade is decided by the source title (`Nalivy Core · opus`, `Nalivy Core · flac`, `FLAC`, `320kbps`). A generic title (`Quality 320`, `Audio source 1`) is never probed and never replaced.

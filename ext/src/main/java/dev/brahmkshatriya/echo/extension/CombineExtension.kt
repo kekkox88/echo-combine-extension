@@ -16,6 +16,7 @@ import dev.brahmkshatriya.echo.common.clients.SaveClient
 import dev.brahmkshatriya.echo.common.clients.SearchFeedClient
 import dev.brahmkshatriya.echo.common.clients.ShareClient
 import dev.brahmkshatriya.echo.common.clients.TrackClient
+import dev.brahmkshatriya.echo.common.helpers.PagedData
 import dev.brahmkshatriya.echo.common.models.Album
 import dev.brahmkshatriya.echo.common.models.Artist
 import dev.brahmkshatriya.echo.common.models.EchoMediaItem
@@ -23,6 +24,7 @@ import dev.brahmkshatriya.echo.common.models.Feed
 import dev.brahmkshatriya.echo.common.models.Playlist
 import dev.brahmkshatriya.echo.common.models.Radio
 import dev.brahmkshatriya.echo.common.models.Shelf
+import dev.brahmkshatriya.echo.common.models.Tab
 import dev.brahmkshatriya.echo.common.models.Streamable
 import dev.brahmkshatriya.echo.common.models.Track
 import dev.brahmkshatriya.echo.common.providers.MusicExtensionsProvider
@@ -63,6 +65,13 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         const val KEY_FIRST_AVAILABLE = "first_available"
         const val KEY_PREFER_LOSSLESS = "prefer_lossless"
         const val KEY_DIAGNOSTICS = "combine_diagnostics"
+        const val KEY_PODCAST_HOME = "podcast_home"
+        const val KEY_PODCAST_TOP = "podcast_top"
+        const val PODCAST_EXT_ID = "nalivy_podcast"
+        const val PODCAST_SHOW_PREFIX = "show:"
+        const val PODCAST_EPISODE_PREFIX = "ep:"
+        private const val PODCAST_STREAM = "combine_podcast_stream"
+        private const val PODCAST_TIMEOUT_MS = 4000L
         // Timing rules, one place to tune them.
         // Normal search: 6 s. Deferred provider (manual switch): 12 s.
         private const val SEARCH_TIMEOUT_MS = 6000L
@@ -309,6 +318,23 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             )
         )
 
+        settingsList.add(
+            SettingSwitch(
+                Localization.text("Podcasts in Home and Search"),
+                KEY_PODCAST_HOME,
+                Localization.text("Merge Nalivy Podcast shows into Home and Search results. Nalivy Podcast must stay enabled."),
+                true
+            )
+        )
+        settingsList.add(
+            SettingSwitch(
+                Localization.text("Podcasts at the top of Home"),
+                KEY_PODCAST_TOP,
+                Localization.text("Show podcast shelves before music in Home. Off: after the music."),
+                false
+            )
+        )
+
         val developer = mutableListOf<Setting>(
             SettingSwitch(Localization.text("Diagnostic Mode (DEV)"), KEY_DIAGNOSTICS, Localization.text("Log provider searches, timing and source loads; include search details in errors"), false)
         )
@@ -430,7 +456,12 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         return instance.value().getOrNull() as? T
     }
 
-    override suspend fun loadHomeFeed(): Feed<Shelf> = getMetadataExtension().client<HomeFeedClient>().loadHomeFeed()
+    override suspend fun loadHomeFeed(): Feed<Shelf> {
+        val metaFeed = getMetadataExtension().client<HomeFeedClient>().loadHomeFeed()
+        if (!podcastsInHome()) return metaFeed
+        val podcast = podcastExtensionOrNull() ?: return metaFeed
+        return withPodcasts(metaFeed, { podcastHomeShelves(podcast) }, podcastsAtTop())
+    }
 
     override suspend fun loadLibraryFeed(): Feed<Shelf> {
         val client = getMetadataExtension().clientOrNull<LibraryFeedClient>()
@@ -438,7 +469,63 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         return client.loadLibraryFeed()
     }
 
-    override suspend fun loadSearchFeed(query: String): Feed<Shelf> = getMetadataExtension().client<SearchFeedClient>().loadSearchFeed(query)
+    override suspend fun loadSearchFeed(query: String): Feed<Shelf> {
+        val metaFeed = getMetadataExtension().client<SearchFeedClient>().loadSearchFeed(query)
+        if (!podcastsInHome() || query.isBlank()) return metaFeed
+        val podcast = podcastExtensionOrNull() ?: return metaFeed
+        return withPodcasts(metaFeed, { podcastSearchShelves(podcast, query) }, atTop = false)
+    }
+
+    // --- Nalivy Podcast: Home and Search merge (podcasts come from the nalivy_podcast extension) ---
+
+    private fun podcastsInHome(): Boolean = settings.getBoolean(KEY_PODCAST_HOME) != false
+
+    private fun podcastsAtTop(): Boolean = settings.getBoolean(KEY_PODCAST_TOP) == true
+
+    private suspend fun podcastExtensionOrNull(): MusicExtension? =
+        awaitExtensions().firstOrNull { it.id == PODCAST_EXT_ID }
+
+    private fun isPodcastShow(playlist: Playlist): Boolean =
+        playlist.id.startsWith(PODCAST_SHOW_PREFIX) && playlist.extras["feed"]?.startsWith("http") == true
+
+    private fun isPodcastEpisode(track: Track): Boolean =
+        track.id.startsWith(PODCAST_EPISODE_PREFIX) &&
+            (track.extras["enc"]?.startsWith("http") == true || track.extras["feed"]?.startsWith("http") == true)
+
+    private fun isDefaultTab(feed: Feed<*>, tab: Tab?): Boolean {
+        if (feed.tabs.isEmpty()) return true
+        val first = feed.notSortTabs.firstOrNull() ?: return true
+        return tab == null || tab.id == first.id
+    }
+
+    private suspend fun podcastHomeShelves(podcast: MusicExtension): List<Shelf> =
+        kotlinx.coroutines.withTimeoutOrNull(PODCAST_TIMEOUT_MS) {
+            tryProvider {
+                val feed = podcast.client<HomeFeedClient>().loadHomeFeed()
+                feed.getPagedData(feed.notSortTabs.firstOrNull()).pagedData.loadAll()
+            } ?: emptyList()
+        } ?: emptyList()
+
+    private suspend fun podcastSearchShelves(podcast: MusicExtension, query: String): List<Shelf> =
+        kotlinx.coroutines.withTimeoutOrNull(PODCAST_TIMEOUT_MS) {
+            tryProvider {
+                val feed = podcast.client<SearchFeedClient>().loadSearchFeed(query)
+                feed.getPagedData(feed.notSortTabs.firstOrNull()).pagedData.loadAll()
+            } ?: emptyList()
+        } ?: emptyList()
+
+    private fun withPodcasts(feed: Feed<Shelf>, shelves: suspend () -> List<Shelf>, atTop: Boolean): Feed<Shelf> =
+        Feed(feed.tabs) { tab ->
+            val data = feed.getPagedData(tab)
+            if (!isDefaultTab(feed, tab)) data
+            else {
+                val podcast = PagedData.Single { shelves() }
+                data.copy(
+                    pagedData = if (atTop) PagedData.Concat(podcast, data.pagedData)
+                    else PagedData.Concat(data.pagedData, podcast)
+                )
+            }
+        }
 
     private fun trace(message: String) {
         if (settings.getBoolean(KEY_DIAGNOSTICS) == true) {
@@ -458,6 +545,16 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     }
 
     private suspend fun loadTrackInternal(track: Track, isDownload: Boolean): Track {
+        if (isPodcastEpisode(track)) {
+            val podcast = podcastExtensionOrNull()
+                ?: throw IllegalStateException("Nalivy Podcast is not enabled")
+            val loaded = podcast.client<TrackClient>().loadTrack(track, isDownload)
+            trace("podcast track=${track.id} streams=${loaded.streamables.size}")
+            // The episode audio is the publisher's direct URL: no stream provider is asked.
+            return loaded.copy(streamables = loaded.streamables.map { stream ->
+                stream.copy(extras = stream.extras + (PODCAST_STREAM to "true"))
+            })
+        }
         val metaExt = getMetadataExtension()
         val metaClient = metaExt.client<TrackClient>()
         val metaStarted = System.nanoTime()
@@ -542,8 +639,12 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         return emptyList()
     }
 
-    override suspend fun loadStreamableMedia(streamable: Streamable, isDownload: Boolean): Streamable.Media = observe("media ${streamable.extras[STREAM_EXT_ID]}") {
-        loadMediaInternal(streamable, isDownload)
+    override suspend fun loadStreamableMedia(streamable: Streamable, isDownload: Boolean): Streamable.Media = observe("media ${streamable.extras[STREAM_EXT_ID] ?: if (streamable.extras[PODCAST_STREAM] == "true") PODCAST_EXT_ID else null}") {
+        if (streamable.extras[PODCAST_STREAM] == "true") {
+            val podcast = podcastExtensionOrNull()
+                ?: throw IllegalStateException("Nalivy Podcast is not enabled")
+            podcast.client<TrackClient>().loadStreamableMedia(streamable, isDownload)
+        } else loadMediaInternal(streamable, isDownload)
     }
 
     private suspend fun loadMediaInternal(streamable: Streamable, isDownload: Boolean): Streamable.Media {
@@ -768,7 +869,9 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         })
     }
 
-    override suspend fun loadFeed(track: Track): Feed<Shelf>? = getMetadataExtension().client<TrackClient>().loadFeed(track)
+    override suspend fun loadFeed(track: Track): Feed<Shelf>? =
+        if (isPodcastEpisode(track)) podcastExtensionOrNull()?.client<TrackClient>()?.loadFeed(track)
+        else getMetadataExtension().client<TrackClient>().loadFeed(track)
 
     // Register waiters before suspending so cancellation cannot orphan a lock.
     private suspend fun <T> coordinated(key: SearchKey, classic: Boolean, block: suspend () -> T): T {
@@ -1260,9 +1363,18 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     override suspend fun loadFeed(album: Album): Feed<Shelf>? = getMetadataExtension().client<AlbumClient>().loadFeed(album)
     override suspend fun loadArtist(artist: Artist): Artist = getMetadataExtension().client<ArtistClient>().loadArtist(artist)
     override suspend fun loadFeed(artist: Artist): Feed<Shelf> = getMetadataExtension().client<ArtistClient>().loadFeed(artist)
-    override suspend fun loadPlaylist(playlist: Playlist): Playlist = getMetadataExtension().client<PlaylistClient>().loadPlaylist(playlist)
-    override suspend fun loadTracks(playlist: Playlist): Feed<Track> = getMetadataExtension().client<PlaylistClient>().loadTracks(playlist)
-    override suspend fun loadFeed(playlist: Playlist): Feed<Shelf>? = getMetadataExtension().client<PlaylistClient>().loadFeed(playlist)
+    private suspend fun podcastForPlaylist(playlist: Playlist): MusicExtension? =
+        if (isPodcastShow(playlist)) podcastExtensionOrNull() else null
+
+    override suspend fun loadPlaylist(playlist: Playlist): Playlist =
+        podcastForPlaylist(playlist)?.client<PlaylistClient>()?.loadPlaylist(playlist)
+            ?: getMetadataExtension().client<PlaylistClient>().loadPlaylist(playlist)
+    override suspend fun loadTracks(playlist: Playlist): Feed<Track> =
+        podcastForPlaylist(playlist)?.client<PlaylistClient>()?.loadTracks(playlist)
+            ?: getMetadataExtension().client<PlaylistClient>().loadTracks(playlist)
+    override suspend fun loadFeed(playlist: Playlist): Feed<Shelf>? =
+        podcastForPlaylist(playlist)?.client<PlaylistClient>()?.loadFeed(playlist)
+            ?: getMetadataExtension().client<PlaylistClient>().loadFeed(playlist)
     override suspend fun listEditablePlaylists(track: Track?): List<Pair<Playlist, Boolean>> = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.listEditablePlaylists(track) ?: emptyList()
     override suspend fun createPlaylist(title: String, description: String?): Playlist = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.createPlaylist(title, description) ?: throw Exception(Localization.text("Not supported"))
     override suspend fun addTracksToPlaylist(playlist: Playlist, tracks: List<Track>, index: Int, new: List<Track>) = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.addTracksToPlaylist(playlist, tracks, index, new) ?: throw Exception(Localization.text("Not supported"))
@@ -1275,8 +1387,16 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     override suspend fun isItemLiked(item: EchoMediaItem): Boolean = getMetadataExtension().clientOrNull<LikeClient>()?.isItemLiked(item) ?: false
     override suspend fun likeItem(item: EchoMediaItem, shouldLike: Boolean) = getMetadataExtension().clientOrNull<LikeClient>()?.likeItem(item, shouldLike) ?: throw Exception(Localization.text("Not supported"))
     override suspend fun onShare(item: EchoMediaItem): String = getMetadataExtension().clientOrNull<ShareClient>()?.onShare(item) ?: throw Exception(Localization.text("Not supported"))
-    override suspend fun isFollowing(item: EchoMediaItem): Boolean = getMetadataExtension().clientOrNull<FollowClient>()?.isFollowing(item) ?: false
-    override suspend fun followItem(item: EchoMediaItem, shouldFollow: Boolean) = getMetadataExtension().clientOrNull<FollowClient>()?.followItem(item, shouldFollow) ?: throw Exception(Localization.text("Not supported"))
+    override suspend fun isFollowing(item: EchoMediaItem): Boolean =
+        if (item is Playlist && isPodcastShow(item)) podcastExtensionOrNull()?.clientOrNull<FollowClient>()?.isFollowing(item) ?: false
+        else getMetadataExtension().clientOrNull<FollowClient>()?.isFollowing(item) ?: false
+    override suspend fun followItem(item: EchoMediaItem, shouldFollow: Boolean) {
+        if (item is Playlist && isPodcastShow(item)) {
+            val client = podcastExtensionOrNull()?.clientOrNull<FollowClient>()
+                ?: throw Exception("Nalivy Podcast is not enabled")
+            client.followItem(item, shouldFollow)
+        } else getMetadataExtension().clientOrNull<FollowClient>()?.followItem(item, shouldFollow)
+    }
     override suspend fun getFollowersCount(item: EchoMediaItem): Long? = getMetadataExtension().clientOrNull<FollowClient>()?.getFollowersCount(item)
     override suspend fun isItemHidden(item: EchoMediaItem): Boolean = getMetadataExtension().clientOrNull<HideClient>()?.isItemHidden(item) ?: false
     override suspend fun hideItem(item: EchoMediaItem, shouldHide: Boolean) = getMetadataExtension().clientOrNull<HideClient>()?.hideItem(item, shouldHide) ?: throw Exception(Localization.text("Not supported"))
