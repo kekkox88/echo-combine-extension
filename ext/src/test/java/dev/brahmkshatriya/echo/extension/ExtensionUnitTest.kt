@@ -37,6 +37,8 @@ class ExtensionUnitTest {
         var beforeSearch: suspend () -> Unit = {}
         var loadedStreamable: Streamable? = null
         var download: Boolean? = null
+        var mediaTitle: String? = null
+        var mediaQuality: Int = 0
 
         override suspend fun loadSearchFeed(query: String): Feed<Shelf> {
             searches++
@@ -60,7 +62,7 @@ class ExtensionUnitTest {
             loadedStreamable = streamable
             download = isDownload
             mediaFailure?.let { throw it }
-            return Streamable.Media.Server(listOf(Streamable.Source.Http(NetworkRequest("https://test/${streamable.id}"))), false)
+            return Streamable.Media.Server(listOf(Streamable.Source.Http(NetworkRequest("https://test/${streamable.id}"), quality = mediaQuality, title = mediaTitle)), false)
         }
 
         override suspend fun loadFeed(track: Track): Feed<Shelf>? = null
@@ -845,6 +847,66 @@ class ExtensionUnitTest {
                 assertEquals("https://test/correct", (media.sources.single() as Streamable.Source.Http).request.url)
                 assertEquals(0, metadata.streamLoads)
             }
+        }
+    }
+
+    @Test
+    fun qualityFirstPlaysFlacFromAlternativeWhenPreferredAnswersLossy() = runTest {
+        for (priority in listOf(false, true)) {
+            val audio = Provider(listOf(track(id = "preferred"))).apply {
+                mediaTitle = "Nalivy Core · opus"
+                mediaQuality = 50
+            }
+            val backup = Provider(listOf(track(id = "backup"))).apply {
+                mediaTitle = "FLAC"
+                mediaQuality = 100
+            }
+            val config = settings(priority).apply { putString("stream_extension_1", "backup") }
+            val combine = combine(config, "metadata" to Provider(), "audio" to audio, "backup" to backup)
+            val loaded = combine.loadTrack(track(), false)
+            val media = combine.loadStreamableMedia(loaded.servers.first(), false) as Streamable.Media.Server
+            assertEquals("https://test/backup", (media.sources.single() as Streamable.Source.Http).request.url)
+            assertEquals("FLAC", media.sources.single().title)
+            assertEquals(1, backup.streamLoads)
+        }
+    }
+
+    @Test
+    fun qualityFirstKeepsLosslessPreferredAndSkipsAlternatives() = runTest {
+        for (priority in listOf(false, true)) {
+            val audio = Provider(listOf(track(id = "preferred"))).apply {
+                mediaTitle = "Nalivy Core · flac"
+                mediaQuality = 100
+            }
+            val backup = Provider(listOf(track(id = "backup"))).apply { mediaTitle = "FLAC" }
+            val config = settings(priority).apply { putString("stream_extension_1", "backup") }
+            val combine = combine(config, "metadata" to Provider(), "audio" to audio, "backup" to backup)
+            val loaded = combine.loadTrack(track(), false)
+            val media = combine.loadStreamableMedia(loaded.servers.first(), false) as Streamable.Media.Server
+            assertEquals("https://test/preferred", (media.sources.single() as Streamable.Source.Http).request.url)
+            assertEquals(0, backup.streamLoads)
+        }
+    }
+
+    @Test
+    fun qualityFirstRespectsSwitchAndKeepsLossyWhenNoFlacExists() = runTest {
+        for (priority in listOf(false, true)) {
+            val audio = Provider(listOf(track(id = "preferred"))).apply { mediaTitle = "Nalivy Core · opus" }
+            val backup = Provider(listOf(track(id = "backup"))).apply { mediaTitle = "320kbps" }
+            val config = settings(priority).apply {
+                putString("stream_extension_1", "backup")
+                putBoolean(CombineExtension.KEY_PREFER_LOSSLESS, false)
+            }
+            val combine = combine(config, "metadata" to Provider(), "audio" to audio, "backup" to backup)
+            val loaded = combine.loadTrack(track(), false)
+            val kept = combine.loadStreamableMedia(loaded.servers.first(), false) as Streamable.Media.Server
+            assertEquals("https://test/preferred", (kept.sources.single() as Streamable.Source.Http).request.url)
+            assertEquals(0, backup.streamLoads)
+
+            config.putBoolean(CombineExtension.KEY_PREFER_LOSSLESS, true)
+            val again = combine.loadStreamableMedia(loaded.servers.first(), false) as Streamable.Media.Server
+            assertEquals("https://test/preferred", (again.sources.single() as Streamable.Source.Http).request.url)
+            assertTrue(backup.streamLoads >= 1)
         }
     }
 

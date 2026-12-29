@@ -56,10 +56,11 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     LibraryFeedClient {
 
     companion object {
-        const val COMBINE_ID = "echo_combine"
+        const val COMBINE_ID = "nalivy_combine"
         const val KEY_METADATA_EXT = "metadata_extension"
         const val KEY_STREAM_EXT = "stream_extension"
         const val KEY_FIRST_AVAILABLE = "first_available"
+        const val KEY_PREFER_LOSSLESS = "prefer_lossless"
         const val KEY_DIAGNOSTICS = "combine_diagnostics"
         private const val STREAM_EXT_ID = "stream_ext_id"
         private const val ORIGINAL_STREAM = "combine_original_stream"
@@ -204,7 +205,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.6")
+            appendLine("Nalivy Combine Diagnostic Report v1.1.0")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -276,6 +277,12 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 KEY_FIRST_AVAILABLE,
                 Localization.text("Search providers in priority order and stop at the first valid match. Disable to search all configured providers."),
                 false
+            ),
+            SettingSwitch(
+                Localization.text("Quality first: play FLAC from another provider"),
+                KEY_PREFER_LOSSLESS,
+                Localization.text("When the selected provider answers with lossy audio (AAC, MP3, Opus), ask the alternative providers for FLAC and play it if one has it. Off: the selected provider answer always plays."),
+                true
             ),
             SettingList(
                 Localization.text("Preferred Stream Extension"),
@@ -507,7 +514,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 }
                 val servers = metaTrack.copy(streamables = streams).servers
                 trace("priority STOP provider=${ext.id} menu=${listOf(ext.id) + exts.filter { it.id != ext.id }.map { it.id }}")
-                return listOf(providerServer(ext, servers)) + alternatives
+                return listOf(providerServer(ext, servers, matchData)) + alternatives
             }
         }
         return emptyList()
@@ -532,19 +539,21 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             require(found.isNotEmpty()) { "Combine: '${provider.name}' could not find '${metadata.title}'." }
             return loadProviderSources(provider, found, isDownload)
         }
+        val matchTrack = streamable.extras[MATCH_TRACK]?.let { encoded ->
+            tryProvider { Json.decodeFromString<Track>(encoded) }
+        }
         streamable.extras[PROVIDER_STREAMS]?.let { encoded ->
-            return loadProviderSources(provider, Json.decodeFromString<List<Streamable>>(encoded), isDownload)
+            val loaded = loadProviderSources(provider, Json.decodeFromString<List<Streamable>>(encoded), isDownload)
+            return preferLosslessMedia(matchTrack, provider, extensions, isDownload, loaded)
         }
         val nativeStream = unwrapStream(streamable)
         val primaryFailure = try {
-            return extensions[index].client<TrackClient>().loadStreamableMedia(nativeStream, isDownload)
+            val loaded = extensions[index].client<TrackClient>().loadStreamableMedia(nativeStream, isDownload)
+            return preferLosslessMedia(matchTrack, provider, extensions, isDownload, loaded)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             error
-        }
-        val matchTrack = streamable.extras[MATCH_TRACK]?.let { encoded ->
-            tryProvider { Json.decodeFromString<Track>(encoded) }
         }
         if (matchTrack != null) {
             for (extension in extensions.filterIndexed { i, _ -> i != index }) {
@@ -564,12 +573,80 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         )
     }
 
-    private fun providerServer(provider: MusicExtension, streams: List<Streamable>): Streamable {
+    private enum class AudioTier { LOSSLESS, LOSSY, UNKNOWN }
+
+    private val LOSSLESS_TITLE = Regex("(flac|lossless|hi-?res|alac)", RegexOption.IGNORE_CASE)
+    private val LOSSY_TITLE = Regex("(opus|aac|mp3|m4a|ogg|vorbis|kbps)", RegexOption.IGNORE_CASE)
+
+    // Quality first: audio tier from the source title only ("Nalivy Core · flac", "FLAC",
+    // "320kbps", "Nalivy Core · opus"). Generic titles ("Quality 320", "Audio source 1")
+    // stay UNKNOWN: they are never probed and never replaced.
+    private fun sourceTier(title: String?): AudioTier {
+        val text = title.orEmpty()
+        if (LOSSLESS_TITLE.containsMatchIn(text)) return AudioTier.LOSSLESS
+        if (LOSSY_TITLE.containsMatchIn(text)) return AudioTier.LOSSY
+        return AudioTier.UNKNOWN
+    }
+
+    private fun mediaTier(media: Streamable.Media): AudioTier {
+        val sources = (media as? Streamable.Media.Server)?.sources.orEmpty()
+        val tiers = sources.map { sourceTier(it.title) }
+        return when {
+            tiers.any { it == AudioTier.LOSSLESS } -> AudioTier.LOSSLESS
+            tiers.any { it == AudioTier.LOSSY } -> AudioTier.LOSSY
+            else -> AudioTier.UNKNOWN
+        }
+    }
+
+    private fun preferLossless(): Boolean = settings.getBoolean(KEY_PREFER_LOSSLESS) != false
+
+    // Only FLAC counts as an upgrade: the first lossless source in provider order wins.
+    // Bounded: a slow alternative never holds playback for more than 8 s.
+    private suspend fun findLosslessAlternative(
+        metadata: Track, provider: MusicExtension, extensions: List<MusicExtension>, isDownload: Boolean
+    ): Streamable.Media? = kotlinx.coroutines.withTimeoutOrNull(8000L) {
+        for (ext in extensions) {
+            if (ext.id == provider.id) continue
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val matched = tryProvider { findTrackInStreamExtension(metadata, ext, isDownload) } ?: continue
+            for (candidate in matched.servers.sortedByDescending { it.quality }) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                val media = tryProvider {
+                    ext.client<TrackClient>().loadStreamableMedia(unwrapStream(candidate), isDownload)
+                } ?: continue
+                if (mediaTier(media) == AudioTier.LOSSLESS) return@withTimeoutOrNull media
+            }
+        }
+        null
+    }
+
+    private suspend fun preferLosslessMedia(
+        matchTrack: Track?, provider: MusicExtension, extensions: List<MusicExtension>,
+        isDownload: Boolean, current: Streamable.Media
+    ): Streamable.Media {
+        if (matchTrack == null || !preferLossless()) return current
+        val tier = mediaTier(current)
+        if (tier != AudioTier.LOSSY) return current
+        val started = System.nanoTime()
+        trace("quality PROBE provider=${provider.id} tier=$tier")
+        val upgraded = findLosslessAlternative(matchTrack, provider, extensions, isDownload)
+        if (upgraded != null) {
+            count("quality first upgrades")
+            trace("quality UPGRADE provider=${provider.id} elapsedMs=${(System.nanoTime() - started) / 1000000}")
+            return upgraded
+        }
+        trace("quality KEEP provider=${provider.id} elapsedMs=${(System.nanoTime() - started) / 1000000}")
+        return current
+    }
+
+    private fun providerServer(provider: MusicExtension, streams: List<Streamable>, matchData: String? = null): Streamable {
         val sorted = streams.sortedByDescending { it.quality }
-        return Streamable.server(sorted.first().id, 0, provider.name, mapOf(
+        val extras = mutableMapOf(
             STREAM_EXT_ID to provider.id,
             PROVIDER_STREAMS to Json.encodeToString(sorted)
-        ))
+        )
+        if (matchData != null) extras[MATCH_TRACK] = matchData
+        return Streamable.server(sorted.first().id, 0, provider.name, extras)
     }
 
     private suspend fun loadProviderSources(

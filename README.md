@@ -1,3 +1,17 @@
+# Nalivy Combine (fork)
+
+Fork of [Combine Extension](https://github.com/thenewgessiko/echo-combine-extension) v1.0.6 by kekkox88.
+It has its own extension id (`nalivy_combine`) and can live next to the official Combine.
+
+**New: Quality first: play FLAC from another provider** (setting, default ON).
+
+- Priority Mode and Classic Mode: when the provider that answers gives lossy audio (AAC, MP3, Opus), Combine asks the other configured providers for FLAC and plays it if one has it.
+- The upgrade is decided by the source title (`Nalivy Core · opus`, `Nalivy Core · flac`, `FLAC`, `320kbps`). A generic title (`Quality 320`, `Audio source 1`) is never probed and never replaced.
+- Only real FLAC counts as an upgrade. The probe is bounded to 8 seconds: a slow alternative never holds playback.
+- Manual provider switch from the Server menu is unchanged: the provider you pick is the provider that plays.
+
+Example: Preferred = Nalivy Core, 2nd = Deezer. "Fine With You" has no FLAC in Nalivy Core, so Nalivy answers Opus; Combine then asks Deezer and plays its FLAC.
+
 # 🎵 Echo Combine Extension ☆
 
 [![Stable release][release-badge]][stable-download]
