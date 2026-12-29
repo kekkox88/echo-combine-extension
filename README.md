@@ -7,7 +7,8 @@ It has its own extension id (`nalivy_combine`) and can live next to the official
 
 - Priority Mode and Classic Mode: when the provider that answers gives lossy audio (AAC, MP3, Opus), Combine asks the other configured providers for FLAC and plays it if one has it.
 - The upgrade is decided by the source title (`Nalivy Core · opus`, `Nalivy Core · flac`, `FLAC`, `320kbps`). A generic title (`Quality 320`, `Audio source 1`) is never probed and never replaced.
-- Only real FLAC counts as an upgrade. The probe is bounded to 8 seconds: a slow alternative never holds playback.
+- Only real FLAC counts as an upgrade. All alternative providers are asked at the same time: the first FLAC answer wins. The probe is bounded to 7 seconds (6 s each, direct queries only for 2.5 s): a slow alternative never holds playback.
+- Timing rules (v1.2.0): normal search 6 s, deferred provider search 12 s, Priority Mode 10 s in total across all providers, best candidate first (same ISRC, then exact title, then closest duration).
 - Manual provider switch from the Server menu is unchanged: the provider you pick is the provider that plays.
 
 Example: Preferred = Nalivy Core, 2nd = Deezer. "Fine With You" has no FLAC in Nalivy Core, so Nalivy answers Opus; Combine then asks Deezer and plays its FLAC.

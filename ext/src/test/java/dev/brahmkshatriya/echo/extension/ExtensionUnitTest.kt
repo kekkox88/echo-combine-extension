@@ -911,6 +911,32 @@ class ExtensionUnitTest {
     }
 
     @Test
+    fun qualityProbeAsksAlternativesInParallelAndFirstFlacWins() = runTest {
+        val audio = Provider(listOf(track(id = "preferred"))).apply { mediaTitle = "Nalivy Core · opus" }
+        val slow = Provider(listOf(track(id = "slow"))).apply {
+            beforeSearch = { delay(3000) }
+            mediaTitle = "FLAC"
+        }
+        val fast = Provider(listOf(track(id = "fast"))).apply {
+            beforeSearch = { delay(300) }
+            mediaTitle = "FLAC"
+        }
+        val config = settings(true).apply {
+            putString("stream_extension_1", "slow")
+            putString("stream_extension_2", "fast")
+        }
+        val combine = combine(config, "metadata" to Provider(), "audio" to audio, "slow" to slow, "fast" to fast)
+        val loaded = combine.loadTrack(track(), false)
+        val started = testScheduler.currentTime
+        val media = combine.loadStreamableMedia(loaded.servers.first(), false) as Streamable.Media.Server
+        val elapsed = testScheduler.currentTime - started
+        assertEquals("https://test/fast", (media.sources.single() as Streamable.Source.Http).request.url)
+        // Sequential probing would wait 3 s for the slow provider first.
+        assertTrue("probe took ${elapsed}ms", elapsed < 1500L)
+        assertEquals(1, fast.streamLoads)
+    }
+
+    @Test
     fun metadataStreamsAreNeverReturnedEvenWhenAudioFails() = runTest {
         for (firstAvailable in listOf(false, true)) {
             val metadata = Provider()

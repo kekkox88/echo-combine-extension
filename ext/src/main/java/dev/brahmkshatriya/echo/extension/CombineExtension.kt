@@ -37,6 +37,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -62,6 +63,20 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         const val KEY_FIRST_AVAILABLE = "first_available"
         const val KEY_PREFER_LOSSLESS = "prefer_lossless"
         const val KEY_DIAGNOSTICS = "combine_diagnostics"
+        // Timing rules, one place to tune them.
+        // Normal search: 6 s. Deferred provider (manual switch): 12 s.
+        private const val SEARCH_TIMEOUT_MS = 6000L
+        private const val DEFERRED_SEARCH_TIMEOUT_MS = 12000L
+        // Deferred search starts new queries or album pages for 4 s; an active match can finish.
+        private const val DEFERRED_DISCOVERY_MS = 4000L
+        // Priority Mode: all providers together get 10 s, each one still gets up to 6 s.
+        private const val PRIORITY_TOTAL_MS = 10000L
+        private const val PRIORITY_MIN_PROVIDER_MS = 800L
+        // Quality first probe: every alternative runs in parallel. 7 s in total, 6 s each,
+        // direct queries only for 2.5 s (album pages are not worth the wait for a FLAC upgrade).
+        private const val PROBE_TOTAL_MS = 7000L
+        private const val PROBE_PROVIDER_MS = 6000L
+        private const val PROBE_DISCOVERY_MS = 2500L
         private const val STREAM_EXT_ID = "stream_ext_id"
         private const val ORIGINAL_STREAM = "combine_original_stream"
         private const val PROVIDER_STREAMS = "combine_provider_streams"
@@ -205,7 +220,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Nalivy Combine Diagnostic Report v1.1.0")
+            appendLine("Nalivy Combine Diagnostic Report v1.2.0")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -499,10 +514,17 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         isDownload: Boolean,
         diagnostics: MutableList<String>? = null
     ): List<Streamable> {
+        val totalDeadline = System.nanoTime() + PRIORITY_TOTAL_MS * 1_000_000L
         for (ext in exts) {
+            val remainingMs = (totalDeadline - System.nanoTime()) / 1_000_000L
+            if (remainingMs < PRIORITY_MIN_PROVIDER_MS) {
+                trace("priority BUDGET_END remainingMs=$remainingMs")
+                break
+            }
             val started = System.nanoTime()
-            trace("search START track=${metaTrack.id} provider=${ext.id}")
-            val streams = findTrackInStreamExtension(metaTrack, ext, isDownload, diagnostics)?.streamables
+            trace("search START track=${metaTrack.id} provider=${ext.id} budgetMs=${minOf(SEARCH_TIMEOUT_MS, remainingMs)}")
+            val streams = findTrackInStreamExtension(metaTrack, ext, isDownload, diagnostics,
+                budgetMs = minOf(SEARCH_TIMEOUT_MS, remainingMs))?.streamables
             trace("search END provider=${ext.id} found=${!streams.isNullOrEmpty()} elapsedMs=${(System.nanoTime() - started) / 1000000}")
             if (!streams.isNullOrEmpty()) {
                 val matchData = Json.encodeToString(metaTrack.copy(streamables = emptyList()))
@@ -600,24 +622,48 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun preferLossless(): Boolean = settings.getBoolean(KEY_PREFER_LOSSLESS) != false
 
-    // Only FLAC counts as an upgrade: the first lossless source in provider order wins.
-    // Bounded: a slow alternative never holds playback for more than 8 s.
+    // Only FLAC counts as an upgrade. Every alternative provider is asked at the same time:
+    // the first lossless answer wins. Bounded: a slow alternative never holds playback
+    // for more than 7 s, and a failing one stops after its own 6 s search / 2.5 s discovery.
     private suspend fun findLosslessAlternative(
         metadata: Track, provider: MusicExtension, extensions: List<MusicExtension>, isDownload: Boolean
-    ): Streamable.Media? = kotlinx.coroutines.withTimeoutOrNull(8000L) {
-        for (ext in extensions) {
-            if (ext.id == provider.id) continue
-            kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            val matched = tryProvider { findTrackInStreamExtension(metadata, ext, isDownload) } ?: continue
-            for (candidate in matched.servers.sortedByDescending { it.quality }) {
-                kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                val media = tryProvider {
-                    ext.client<TrackClient>().loadStreamableMedia(unwrapStream(candidate), isDownload)
-                } ?: continue
-                if (mediaTier(media) == AudioTier.LOSSLESS) return@withTimeoutOrNull media
+    ): Streamable.Media? = kotlinx.coroutines.withTimeoutOrNull(PROBE_TOTAL_MS) {
+        val alternatives = extensions.filter { it.id != provider.id }
+        if (alternatives.isEmpty()) return@withTimeoutOrNull null
+        coroutineScope {
+            val answers = kotlinx.coroutines.channels.Channel<Streamable.Media?>(alternatives.size)
+            val jobs = alternatives.map { ext ->
+                launch {
+                    answers.trySend(tryProvider { probeProvider(metadata, ext, isDownload) })
+                }
+            }
+            try {
+                repeat(alternatives.size) {
+                    val media = answers.receive()
+                    if (media != null) {
+                        trace("quality PROBE_HIT from=${provider.id}")
+                        return@coroutineScope media
+                    }
+                }
+                null
+            } finally {
+                jobs.forEach { it.cancel() }
+                answers.close()
             }
         }
-        null
+    }
+
+    private suspend fun probeProvider(metadata: Track, ext: MusicExtension, isDownload: Boolean): Streamable.Media? {
+        val matched = findTrackInStreamExtension(metadata, ext, isDownload, deferred = false,
+            budgetMs = PROBE_PROVIDER_MS, discoveryMsOverride = PROBE_DISCOVERY_MS) ?: return null
+        for (candidate in matched.servers.sortedByDescending { it.quality }) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val media = tryProvider {
+                ext.client<TrackClient>().loadStreamableMedia(unwrapStream(candidate), isDownload)
+            } ?: continue
+            if (mediaTier(media) == AudioTier.LOSSLESS) return media
+        }
+        return null
     }
 
     private suspend fun preferLosslessMedia(
@@ -803,24 +849,25 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     internal open fun discoveryTimeNanos(): Long = System.nanoTime()
 
-    private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>? = null, deferred: Boolean = false, classic: Boolean = false): Track? {
+    private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>? = null, deferred: Boolean = false, classic: Boolean = false, budgetMs: Long? = null, discoveryMsOverride: Long? = null): Track? {
         val key = SearchKey(streamExt, settings.getString(KEY_METADATA_EXT), metaTrack.id, normalize(cleanTitle(metaTrack.title)),
             metaTrack.artists.map { normalize(it.name) }.sorted(), metaTrack.duration.toString(),
             metaTrack.isrc.orEmpty().replace("-", "").trim().uppercase(Locale.ROOT), isDownload)
-        if (!classic) return timedSearch(metaTrack, streamExt, isDownload, diagnostics, deferred, key, coordinatedAlready = false)
+        if (!classic) return timedSearch(metaTrack, streamExt, isDownload, diagnostics, deferred, key, coordinatedAlready = false, budgetMs = budgetMs, discoveryMsOverride = discoveryMsOverride)
         return coordinated(key, classic) {
-            timedSearch(metaTrack, streamExt, isDownload, diagnostics, deferred, key)
+            timedSearch(metaTrack, streamExt, isDownload, diagnostics, deferred, key, budgetMs = budgetMs, discoveryMsOverride = discoveryMsOverride)
         }
     }
 
     private suspend fun timedSearch(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean,
-        diagnostics: MutableList<String>?, deferred: Boolean, key: SearchKey, coordinatedAlready: Boolean = true): Track? = observe("search ${streamExt.id}") {
+        diagnostics: MutableList<String>?, deferred: Boolean, key: SearchKey, coordinatedAlready: Boolean = true,
+        budgetMs: Long? = null, discoveryMsOverride: Long? = null): Track? = observe("search ${streamExt.id}") {
         val started = System.nanoTime()
         try {
-            val budget = if (deferred) 12000L else 6000L
+            val budget = budgetMs ?: if (deferred) DEFERRED_SEARCH_TIMEOUT_MS else SEARCH_TIMEOUT_MS
             // Echo Fluid may cancel the entire manual switch at six seconds.
             // Stop starting speculative work early, but allow an active match to finish.
-            val discoveryMs = if (deferred && !isDownload) 4000L else budget
+            val discoveryMs = discoveryMsOverride ?: if (deferred && !isDownload) DEFERRED_DISCOVERY_MS else budget
             val deadline = discoveryTimeNanos() + discoveryMs * 1_000_000L
             trace("search BUDGET provider=${streamExt.id} deferred=$deferred timeoutMs=$budget discoveryMs=$discoveryMs")
             kotlinx.coroutines.withTimeout(budget) {
@@ -938,7 +985,17 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 false
             }
             if (reasons.isNotEmpty()) trace("search REJECTIONS provider=${streamExt.id} phase=$phase counts=$reasons")
-            return accepted.sortedByDescending { sameIsrc(it, metaTrack) }
+            // Best candidate first: same ISRC, then exact title, then the closest duration.
+            val exactTitle = normalize(cleanTitle(metaTrack.title))
+            val wantedMs = metaTrack.duration
+            return accepted.sortedWith(
+                compareByDescending<Track> { sameIsrc(it, metaTrack) }
+                    .thenByDescending { normalize(cleanTitle(it.title)) == exactTitle }
+                    .thenBy { candidate ->
+                        val a = candidate.duration
+                        if (wantedMs != null && a != null && wantedMs > 0 && a > 0) kotlin.math.abs(a - wantedMs) else Long.MAX_VALUE
+                    }
+            )
         }
 
         suspend fun direct(queryIndex: Int): Track? {
