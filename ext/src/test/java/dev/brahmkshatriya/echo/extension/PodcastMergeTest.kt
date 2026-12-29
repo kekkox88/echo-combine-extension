@@ -149,4 +149,28 @@ class PodcastMergeTest {
         assertEquals(listOf("songs"), searchIds(combine, "  "))
         assertEquals(listOf("test"), podcast.searchQueries)
     }
+
+    @Test
+    fun searchHidesSpotifyPodcastsAndKeepsMusicAndNalivyPodcasts() = runTest {
+        val spotifyShow = Album(id = "spotify:show:abc", title = "Show", type = Album.Type.Show)
+        val spotifyEpisode = Track(id = "spotify:episode:1", title = "Ep", type = Track.Type.Podcast,
+            album = Album("spotify:show:abc", "Show", type = Album.Type.Show))
+        val spotifyPlaylistShow = Playlist(id = "spotify:show:xyz", title = "Show 2", isEditable = false)
+        val meta = Base(listOf(
+            Shelf.Lists.Tracks("songs", "Songs", listOf(
+                Track("t1", "Song", artists = listOf(Artist("a", "A"))), spotifyEpisode)),
+            Shelf.Lists.Items("podcasts", "Podcasts", listOf(spotifyShow, spotifyPlaylistShow)),
+            Shelf.Lists.Items("albums", "Albums", listOf(Album("spotify:album:1", "Album")))
+        ))
+        val podcast = Base(listOf(Shelf.Lists.Items("podcast_shows", "Podcast", listOf(show))))
+        val combine = combine(settings(), meta, Base(), podcast)
+        val feed = combine.loadSearchFeed("test")
+        val shelves = feed.getPagedData(feed.notSortTabs.firstOrNull()).pagedData.loadAll()
+        assertEquals(listOf("songs", "albums", "podcast_shows"), shelves.map { it.id })
+        assertEquals(listOf("t1"), (shelves[0] as Shelf.Lists.Tracks).list.map { it.id })
+        val combineOff = combine(settings().apply { putBoolean(CombineExtension.KEY_PODCAST_HOME, false) }, meta, Base(), podcast)
+        val filtered = combineOff.loadSearchFeed("test")
+        val filteredShelves = filtered.getPagedData(filtered.notSortTabs.firstOrNull()).pagedData.loadAll()
+        assertEquals(listOf("songs", "albums"), filteredShelves.map { it.id })
+    }
 }

@@ -471,10 +471,43 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     override suspend fun loadSearchFeed(query: String): Feed<Shelf> {
         val metaFeed = getMetadataExtension().client<SearchFeedClient>().loadSearchFeed(query)
-        if (!podcastsInHome() || query.isBlank()) return metaFeed
-        val podcast = podcastExtensionOrNull() ?: return metaFeed
-        return withPodcasts(metaFeed, { podcastSearchShelves(podcast, query) }, atTop = false)
+        // Spotify shows and episodes in the metadata search cannot play in Combine (their
+        // audio is not in the audio providers): hide them and the shelves left empty.
+        // Nalivy Podcast adds its own playable shows below.
+        val filtered = withoutUnreachablePodcasts(metaFeed)
+        if (!podcastsInHome() || query.isBlank()) return filtered
+        val podcast = podcastExtensionOrNull() ?: return filtered
+        return withPodcasts(filtered, { podcastSearchShelves(podcast, query) }, atTop = false)
     }
+
+    private fun isUnreachablePodcast(item: EchoMediaItem): Boolean = when (item) {
+        is Album -> item.type == Album.Type.Show || item.id.startsWith("spotify:show:")
+        is Playlist -> item.id.startsWith("spotify:show:") ||
+            item.extras["type"].equals("show", true) || item.extras["type"].equals("podcast", true)
+        is Track -> item.type == Track.Type.Podcast || item.id.startsWith("spotify:episode:")
+        else -> false
+    }
+
+    private fun withoutUnreachablePodcastShelf(shelf: Shelf): Shelf? = when (shelf) {
+        is Shelf.Lists.Items -> {
+            val kept = shelf.list.filterNot { isUnreachablePodcast(it) }
+            if (kept.isEmpty() && shelf.list.isNotEmpty()) null else shelf.copy(list = kept)
+        }
+        is Shelf.Lists.Tracks -> {
+            val kept = shelf.list.filterNot { isUnreachablePodcast(it) }
+            if (kept.isEmpty() && shelf.list.isNotEmpty()) null else shelf.copy(list = kept)
+        }
+        is Shelf.Item -> if (isUnreachablePodcast(shelf.media)) null else shelf
+        else -> shelf
+    }
+
+    private fun withoutUnreachablePodcasts(feed: Feed<Shelf>): Feed<Shelf> =
+        Feed(feed.tabs) { tab ->
+            val data = feed.getPagedData(tab)
+            data.copy(pagedData = data.pagedData.map { result ->
+                result.getOrThrow().mapNotNull { withoutUnreachablePodcastShelf(it) }
+            })
+        }
 
     // --- Nalivy Podcast: Home and Search merge (podcasts come from the nalivy_podcast extension) ---
 

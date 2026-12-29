@@ -9,6 +9,7 @@ It has its own extension id (`nalivy_combine`) and can live next to the official
 - Search: a "Podcast" shelf with the Nalivy Podcast results (iTunes directory, or the show of an RSS URL) is added after the music results of the default tab.
 - Podcast shows and episodes are routed to Nalivy Podcast: show page, episodes, direct RSS audio, follow/unfollow. Audio providers are not asked for episodes.
 - Nalivy Podcast (extension id `nalivy_podcast`) must be installed and enabled. If it is missing or slow (4 s limit), Home and Search stay music only.
+- Search hides Spotify podcasts (shows `Album.Type.Show`, episodes `Track.Type.Podcast`, `spotify:show:` / `spotify:episode:` items) that cannot play in Combine; shelves left empty disappear.
 
 **Quality first: play FLAC from another provider** (setting, default ON).
 
