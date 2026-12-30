@@ -204,7 +204,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.7-dev.2")
+            appendLine("Combine Diagnostic Report v1.0.7-dev.3")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -807,13 +807,21 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val baseTitle = if (allowAlias && eastAsian.containsMatchIn(title)) themeBase(title) else title
         val shortQuery = baseTitle.takeIf { it != title }.orEmpty()
         val latinArtist = if (allowAlias) bilingualName(artistName) else null
+        // A Latin fragment is for discovery only. Always verify the complete name.
+        val simplified = if (allowAlias && han.containsMatchIn(title))
+            converted(simplifier, title)?.takeIf { it != title }.orEmpty() else ""
+        val tail = if (shortQuery.isNotEmpty())
+            Regex("""[a-z]([A-Z]{4,})$""").find(artistName)?.groupValues?.get(1) else null
         val queries = listOf(
             alias?.let { "$it $artistName" }.orEmpty(),
             if (shortQuery.isNotEmpty()) "$shortQuery $artistName" else "",
+            if (shortQuery.isNotEmpty()) simplified else "",
+            tail?.let { "$baseTitle $it" }.orEmpty(),
             latinArtist?.let { "$baseTitle $it" }.orEmpty(),
             "$title $artistName",
             shortQuery,
             if (localized) artistName else "",
+            if (shortQuery.isEmpty() && simplified.isNotEmpty()) "$simplified $artistName" else "",
             title,
             "$albumTitle $artistName",
             albumTitle,
@@ -1111,6 +1119,38 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         return parts[2].ifBlank { parts[3] }.trim().takeIf { it.count(Char::isLetter) >= 4 }
     }
 
+    // Android provides ICU from API 29. JVM tests use ICU4J. On older devices
+    // retain the original search and matching rules if ICU is unavailable.
+    private class ScriptConverter(id: String) {
+        private val type = sequenceOf("android.icu", "com.ibm.icu").mapNotNull { prefix ->
+            try { Class.forName("$prefix.text.Transliterator") }
+            catch (_: ClassNotFoundException) { null }
+        }.first()
+        private val instance = type.getMethod("getInstance", String::class.java).invoke(null, id)
+        private val convert = type.getMethod("transliterate", String::class.java)
+        @Synchronized fun apply(text: String): String = convert.invoke(instance, text) as String
+    }
+
+    private fun converter(id: String) = lazy {
+        try { ScriptConverter(id) } catch (_: Exception) { null } catch (_: LinkageError) { null }
+    }
+
+    private val romanizer by converter("Han-Latin")
+    private val simplifier by converter("Traditional-Simplified")
+    private val han = Regex("""[\u3400-\u9fff]""")
+    private val latinName = Regex("""[a-z][a-z0-9 ]+""")
+
+    private fun converted(engine: ScriptConverter?, value: String): String? =
+        try { engine?.apply(value) } catch (_: Exception) { null }
+
+    private fun romanizedArtist(native: String, latin: String): Boolean {
+        if (native.length > 80 || !han.containsMatchIn(native) || bilingualName(native) == null) return false
+        val expected = normalize(latin)
+        if (!latinName.matches(expected) || expected.count(Char::isLetter) < 6) return false
+        val full = converted(romanizer, native) ?: return false
+        return normalize(full).replace(" ", "") == expected.replace(" ", "")
+    }
+
     private fun localizedMatch(candidate: Track, wanted: Track, title: String): Boolean {
         val artist = wanted.artists.firstOrNull()?.name ?: return false
         val other = candidate.artists.firstOrNull()?.name ?: return false
@@ -1125,10 +1165,16 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val base = themeBase(original)
         val found = themeBase(title)
         val sameArtist = normalize(artist) == normalize(other)
-        if (sameArtist && base == original && found == title) return false
-        if (normalize(artist).isBlank() || normalize(base).isBlank() || normalize(base) != normalize(found)) return false
+        val basesEqual = normalize(base) == normalize(found)
+        val simplifiedEqual = !basesEqual && han.containsMatchIn(base) && han.containsMatchIn(found) &&
+            converted(simplifier, base)?.let { normalize(it) }?.let { simple ->
+                simple.isNotBlank() && converted(simplifier, found)?.let { normalize(it) } == simple
+            } == true
+        if (sameArtist && base == original && found == title && !simplifiedEqual) return false
+        if (normalize(artist).isBlank() || normalize(base).isBlank() || (!basesEqual && !simplifiedEqual)) return false
         if (!sameArtist && bilingualName(artist)?.let { normalize(it) } != normalize(other) &&
-            bilingualName(other)?.let { normalize(it) } != normalize(artist)) return false
+            bilingualName(other)?.let { normalize(it) } != normalize(artist) &&
+            !romanizedArtist(other, artist) && !romanizedArtist(artist, other)) return false
         return listOf(candidate.title, wanted.title).none {
             versionMarkers(it).isNotEmpty() || protectedEdition.containsMatchIn(normalize(it)) ||
                 localizedEdition.containsMatchIn(it)
