@@ -78,6 +78,66 @@ class ExtensionUnitTest {
         override suspend fun loadFeed(album: Album): Feed<Shelf>? = null
     }
 
+    @Test
+    fun latinOnlySearchAndTitleRulesStayUnchanged() = runTest {
+        val wanted = track("Luce - Serie Opening Theme", "Artista").copy(duration = 200000L)
+        val queries = mutableListOf<String>()
+        val audio = Provider(listOf(track("Luce", "Artista").copy(duration = 200000L))).apply {
+            beforeSearch = { queries.add(lastQuery.orEmpty()) }
+        }
+        val client = combine(settings(), "metadata" to Provider(), "audio" to audio)
+        assertTrue(client.loadTrack(wanted, false).servers.isEmpty())
+        assertEquals(listOf("Luce - Serie Opening Theme Artista", "Luce - Serie Opening Theme",
+            "Artista", "Luce"), queries)
+        assertEquals(0, audio.trackLoads)
+        audio.results = listOf(wanted.copy(id = "exact"))
+        assertEquals("exact", client.loadTrack(wanted, false).servers.single().id)
+    }
+
+    @Test
+    fun bilingualArtistsAndThemeCreditsWithoutIsrc() = runTest {
+        for (priority in listOf(true, false)) {
+            for ((title, artist, other) in listOf(
+                Triple("VORTEX(《時光代理人第二季》動畫片頭曲)", "BaishaJAWS", "白鲨BaishaJAWS"),
+                Triple("Tomorrow（アニメ主題歌）", "Singer", "Singer (歌手)"),
+                Triple("Night [드라마 엔딩]", "가수 Singer", "Singer"),
+                Triple("Luce - アニメ Opening Theme", "Artista", "Artista")
+            )) {
+                val wanted = track(title, artist).copy(duration = 249048L)
+                val short = title.takeWhile { it.isLetter() }
+                val result = track(short, other, "right").copy(duration = 250000L)
+                val provider = Provider().apply {
+                    beforeSearch = { results = if (lastQuery == "$short $artist") listOf(result) else emptyList() }
+                }
+                val client = combine(settings(priority), "metadata" to Provider(), "audio" to provider)
+                repeat(2) { assertEquals("right", client.loadTrack(wanted, false).servers.single().id) }
+                assertEquals(1, provider.searches)
+            }
+        }
+    }
+
+    @Test
+    fun localizedNamesRequireIndependentEvidence() = runTest {
+        val wanted = track("Signal(《劇》動畫片頭曲)", "Singer").copy(duration = 200000L)
+        val hit = track("Signal", "歌手Singer", "hit").copy(duration = 200000L)
+        val audio = Provider(listOf(
+            hit.copy(duration = null), hit.copy(duration = 203001L),
+            hit.copy(title = "Signal (Live)"), hit.copy(title = "Signal (Remix)"),
+            hit.copy(title = "Signal (Other subtitle)"), hit.copy(title = "Signals"),
+            track("Signal", "歌手SingerFan").copy(duration = 200000L),
+            track("Signal", "歌手Singer & Other").copy(duration = 200000L)
+        ))
+        val client = combine(settings(), "metadata" to Provider(), "audio" to audio)
+        assertTrue(client.loadTrack(wanted, false).servers.isEmpty())
+        audio.results = listOf(hit.copy(isrc = "JPABC2400002"))
+        assertTrue(client.loadTrack(wanted.copy(isrc = "JPABC2400001"), false).servers.isEmpty())
+        audio.results = listOf(hit.copy(title = "Signal(《剧》动画片头曲)"))
+        assertEquals("hit", client.loadTrack(wanted, false).servers.single().id)
+        val config = settings().apply { putString(CombineExtension.KEY_STREAM_EXT, "soundcloud") }
+        val sc = combine(config, "metadata" to Provider(), "soundcloud" to audio)
+        assertTrue(sc.loadTrack(wanted, false).servers.isEmpty())
+    }
+
     // Synthetic recording codes. No external catalog or network needed.
     @Test
     fun classicCanLearnAnAliasDuringConcurrentSearch() = runTest {
