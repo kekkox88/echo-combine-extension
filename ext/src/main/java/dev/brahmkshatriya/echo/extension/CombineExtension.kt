@@ -204,7 +204,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.7-dev.3")
+            appendLine("Combine Diagnostic Report v1.0.7-dev.4")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -803,6 +803,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val albumTitle = metaTrack.album?.title.orEmpty()
         val allowAlias = !streamExt.id.equals("soundcloud", true)
         val localized = allowAlias && eastAsian.containsMatchIn(title) && validIsrc(metaTrack.isrc)
+        val localizedDiscovery = allowAlias && (eastAsian.containsMatchIn(title) || eastAsian.containsMatchIn(artistName))
         var alias = verifiedAlias(metaTrack, streamExt.id)
         val baseTitle = if (allowAlias && eastAsian.containsMatchIn(title)) themeBase(title) else title
         val shortQuery = baseTitle.takeIf { it != title }.orEmpty()
@@ -810,14 +811,20 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         // A Latin fragment is for discovery only. Always verify the complete name.
         val simplified = if (allowAlias && han.containsMatchIn(title))
             converted(simplifier, title)?.takeIf { it != title }.orEmpty() else ""
-        val tail = if (shortQuery.isNotEmpty())
+        val tail = if (localizedDiscovery)
             Regex("""[a-z]([A-Z]{4,})$""").find(artistName)?.groupValues?.get(1) else null
+        val simpleAlbum = if (localizedDiscovery && han.containsMatchIn(albumTitle))
+            converted(simplifier, albumTitle)?.takeIf { it != albumTitle }.orEmpty() else ""
+        val splitArtist = tail?.let { artistName.dropLast(it.length).trim() + " " + it }
+        if (localizedDiscovery) trace("search LOCALIZED_DISCOVERY provider=${streamExt.id} romanizer=${romanizer != null} simplifier=${simplifier != null}")
         val queries = listOf(
             alias?.let { "$it $artistName" }.orEmpty(),
             if (shortQuery.isNotEmpty()) "$shortQuery $artistName" else "",
             if (shortQuery.isNotEmpty()) simplified else "",
             tail?.let { "$baseTitle $it" }.orEmpty(),
             latinArtist?.let { "$baseTitle $it" }.orEmpty(),
+            simpleAlbum,
+            splitArtist?.let { "$baseTitle $it" }.orEmpty(),
             "$title $artistName",
             shortQuery,
             if (localized) artistName else "",
@@ -826,6 +833,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             "$albumTitle $artistName",
             albumTitle,
             title.substringBeforeLast(" - ", title),
+            tail.orEmpty(),
             artistName
         ).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         val seenTracks = mutableSetOf<String>()
@@ -835,15 +843,39 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val wantedAlbum = normalize(albumTitle)
         val wantedTitle = normalize(title)
         val wantedArtists = metaTrack.artists.map { normalize(it.name) }.filter { it.isNotBlank() }.toSet()
+        val nativeArtistAliases = linkedSetOf<String>()
+        val seenArtistSpellings = mutableSetOf<String>()
+        val triedArtistAliases = mutableSetOf<String>()
+        var aliasSearches = 0
+
+        // Collect a complete, verified alternate spelling from the provider itself.
+        // These names are used only for discovery, never to override the matcher.
+        fun collectArtistAlias(artist: Artist) {
+            if (!localizedDiscovery || nativeArtistAliases.size >= 2 || artist.name.length > 80) return
+            val alternate = normalize(artist.name)
+            if (alternate.isBlank() || alternate == normalize(artistName)) return
+            if (seenArtistSpellings.size >= 256 || !seenArtistSpellings.add(alternate)) return
+            if (nativeArtistAliases.any { normalize(it) == alternate }) return
+            if (!localizedArtistEquivalent(artistName, artist.name)) return
+            if (nativeArtistAliases.add(artist.name)) {
+                count("search localized artist aliases")
+                trace("search LOCALIZED_ARTIST_ALIAS provider=${streamExt.id} count=${nativeArtistAliases.size}")
+            }
+        }
+
         fun collectAlbum(album: Album) {
             val name = normalize(album.title)
             val score = when {
                 name.isBlank() -> return
                 name == wantedAlbum -> 4
+                localizedDiscovery && wantedAlbum.isNotBlank() &&
+                    simplifiedEquivalent(album.title, albumTitle) -> 4
                 name == wantedTitle -> 3
+                localizedDiscovery && simplifiedEquivalent(album.title, title) -> 3
                 wantedAlbum.length >= 5 && (name.startsWith("$wantedAlbum ") ||
                     (name.length >= 5 && wantedAlbum.startsWith("$name "))) -> 2
-                album.artists.any { normalize(it.name) in wantedArtists } -> 1
+                album.artists.any { normalize(it.name) in wantedArtists ||
+                    (localizedDiscovery && localizedArtistEquivalent(artistName, it.name)) } -> 1
                 else -> 0
             }
             if ((albums[album.id]?.first ?: -1) >= score) return
@@ -941,6 +973,11 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                             else -> emptyList()
                         }
                     }
+                    if (localizedDiscovery) {
+                        media.filterIsInstance<Artist>().forEach(::collectArtistAlias)
+                        media.filterIsInstance<Track>().forEach { it.artists.forEach(::collectArtistAlias) }
+                        media.filterIsInstance<Album>().forEach { it.artists.forEach(::collectArtistAlias) }
+                    }
                     media.filterIsInstance<Album>().forEach { album ->
                         collectAlbum(album)
                     }
@@ -1024,6 +1061,27 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             return null
         }
 
+        // Search the provider's spelling immediately rather than exhausting the generic
+        // queries first; keep the same overall timeout and cap added searches.
+        suspend fun tryArtistAliases(): Track? {
+            for (nativeName in nativeArtistAliases.toList()) {
+                if (!triedArtistAliases.add(nativeName)) continue
+                val variants = listOf(
+                    "$baseTitle $nativeName",
+                    if (simplified.isNotEmpty()) "$simplified $nativeName" else ""
+                ).filter { it.isNotBlank() }.distinct()
+                for (query in variants) {
+                    if (query in tried) continue
+                    if (aliasSearches >= 2 || !canExplore()) return null
+                    aliasSearches++
+                    trace("search LOCALIZED_ARTIST_QUERY provider=${streamExt.id} attempt=$aliasSearches")
+                    direct(-1, query)?.let { return it }
+                    fallback(minimum = 4, limit = 1)?.let { return it }
+                }
+            }
+            return null
+        }
+
         // A concurrent provider may have verified a title while this search was running.
         suspend fun tryNewAlias(): Track? {
             if (!localized || alias != null) return null
@@ -1040,6 +1098,10 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             if (!canExplore()) return@tryProvider null
             tryNewAlias()?.let { return@tryProvider it }
             direct(index, queries[index])?.let { return@tryProvider it }
+            if (localizedDiscovery) {
+                tryArtistAliases()?.let { return@tryProvider it }
+                fallback(minimum = 4, limit = 1)?.let { return@tryProvider it }
+            }
             if (index == 1) fallback(minimum = 3, limit = 1)?.let { return@tryProvider it }
         }
         tryNewAlias()?.let { return@tryProvider it }
@@ -1098,7 +1160,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     // Keep the original display title and search it too. Strip only trailing theme credits.
     private val themeCredit = Regex(
-        """(?:\s*[(（【\[]\s*|\s+[-–—]\s+)[^()（）【】\[\]\r\n]{0,120}?(?:片[頭头尾]曲|主[題题]歌|主[題题]曲|插曲|挿入歌|オープニング(?:テーマ)?|エンディング(?:テーマ)?|오프닝|엔딩|주제가|\b(?:opening|ending)\s+(?:theme|song))\s*[)）】\]]?\s*$""",
+        """(?:\s*[(（【\[]\s*|\s+[-–—]\s+)[^()（）【】\[\]\r\n]{0,120}?(?:片[頭头尾]曲|主[題题]歌|主[題题]曲|宣[傳传]曲|插曲|挿入歌|オープニング(?:テーマ)?|エンディング(?:テーマ)?|오프닝|엔딩|주제가|\b(?:opening|ending)\s+(?:theme|song))\s*[)）】\]]?\s*$""",
         RegexOption.IGNORE_CASE
     )
 
@@ -1144,11 +1206,30 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         try { engine?.apply(value) } catch (_: Exception) { null }
 
     private fun romanizedArtist(native: String, latin: String): Boolean {
-        if (native.length > 80 || !han.containsMatchIn(native) || bilingualName(native) == null) return false
+        if (native.length > 80 || !han.containsMatchIn(native)) return false
+        val fragment = bilingualName(native)?.let { normalize(it).replace(" ", "") } ?: return false
         val expected = normalize(latin)
         if (!latinName.matches(expected) || expected.count(Char::isLetter) < 6) return false
+        val compact = expected.replace(" ", "")
+        if (!compact.startsWith(fragment) && !compact.endsWith(fragment)) return false
         val full = converted(romanizer, native) ?: return false
-        return normalize(full).replace(" ", "") == expected.replace(" ", "")
+        return normalize(full).replace(" ", "") == compact
+    }
+
+    private fun localizedArtistEquivalent(a: String, b: String): Boolean {
+        val x = normalize(a)
+        val y = normalize(b)
+        if (x.isBlank() || y.isBlank()) return false
+        return x == y || simplifiedEquivalent(a, b) || bilingualName(a)?.let { normalize(it) } == y ||
+            bilingualName(b)?.let { normalize(it) } == x ||
+            romanizedArtist(a, b) || romanizedArtist(b, a)
+    }
+
+    private fun simplifiedEquivalent(a: String, b: String): Boolean {
+        if (!han.containsMatchIn(a) || !han.containsMatchIn(b)) return false
+        val x = converted(simplifier, a)?.let { normalize(it) } ?: return false
+        val y = converted(simplifier, b)?.let { normalize(it) } ?: return false
+        return x.isNotBlank() && x == y
     }
 
     private fun localizedMatch(candidate: Track, wanted: Track, title: String): Boolean {
@@ -1166,15 +1247,10 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val found = themeBase(title)
         val sameArtist = normalize(artist) == normalize(other)
         val basesEqual = normalize(base) == normalize(found)
-        val simplifiedEqual = !basesEqual && han.containsMatchIn(base) && han.containsMatchIn(found) &&
-            converted(simplifier, base)?.let { normalize(it) }?.let { simple ->
-                simple.isNotBlank() && converted(simplifier, found)?.let { normalize(it) } == simple
-            } == true
+        val simplifiedEqual = !basesEqual && simplifiedEquivalent(base, found)
         if (sameArtist && base == original && found == title && !simplifiedEqual) return false
         if (normalize(artist).isBlank() || normalize(base).isBlank() || (!basesEqual && !simplifiedEqual)) return false
-        if (!sameArtist && bilingualName(artist)?.let { normalize(it) } != normalize(other) &&
-            bilingualName(other)?.let { normalize(it) } != normalize(artist) &&
-            !romanizedArtist(other, artist) && !romanizedArtist(artist, other)) return false
+        if (!localizedArtistEquivalent(artist, other)) return false
         return listOf(candidate.title, wanted.title).none {
             versionMarkers(it).isNotEmpty() || protectedEdition.containsMatchIn(normalize(it)) ||
                 localizedEdition.containsMatchIn(it)
