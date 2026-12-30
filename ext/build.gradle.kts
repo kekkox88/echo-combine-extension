@@ -11,6 +11,7 @@ dependencies {
     compileOnly(libs.kotlin.stdlib)
 
     testImplementation(libs.junit)
+    testImplementation("com.ibm.icu:icu4j:76.1")
     testImplementation(libs.coroutines.test)
     testImplementation(libs.echo.common)
 }
