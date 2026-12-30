@@ -609,7 +609,7 @@ class ExtensionUnitTest {
     }
 
     @Test
-    fun streamSettingsExcludeMetadataAndDisabledProviders() = runTest {
+    fun streamSettingsIncludeMetadataAndExcludeDisabledProviders() = runTest {
         val config = settings()
         val combine = combine(config, "metadata" to Provider(), "audio" to Provider())
         combine.setMusicExtensions(listOf(
@@ -620,7 +620,7 @@ class ExtensionUnitTest {
         ))
         val choices = combine.getSettingItems().filterIsInstance<dev.brahmkshatriya.echo.common.settings.SettingList>()
             .single { it.key == CombineExtension.KEY_STREAM_EXT }.entryValues
-        assertEquals(listOf("none", "audio"), choices)
+        assertEquals(listOf("none", "metadata", "audio"), choices)
         config.putString("stream_extension", "disabled")
         try {
             combine.loadTrack(track(), false)
@@ -841,17 +841,14 @@ class ExtensionUnitTest {
     }
 
     @Test
-    fun changedMetadataSelectionBlocksPreviouslyResolvedAudioProvider() = runTest {
+    fun changedMetadataSelectionKeepsValidAudioProvider() = runTest {
         val config = settings()
         val audio = Provider(listOf(track()))
         val combine = combine(config, "metadata" to Provider(), "audio" to audio)
         val stream = combine.loadTrack(track(), false).servers.first()
         config.putString("metadata_extension", "audio")
-        try {
-            combine.loadStreamableMedia(stream, false)
-            fail("Previously resolved provider is now metadata")
-        } catch (_: IllegalArgumentException) { }
-        assertEquals(0, audio.streamLoads)
+        combine.loadStreamableMedia(stream, false)
+        assertEquals(1, audio.streamLoads)
     }
 
     @Test
@@ -890,9 +887,11 @@ class ExtensionUnitTest {
     }
 
     @Test
-    fun metadataCannotBeSelectedViaLegacyOrPrioritySettings() = runTest {
+    fun metadataCanBeSelectedAsAudioViaLegacyOrPrioritySettings() = runTest {
         for (legacy in listOf(false, true)) {
             for (firstAvailable in listOf(false, true)) {
+                val metadata = Provider(listOf(track(id = "metadata-track")))
+                val audio = Provider(listOf(track(id = "audio-track")))
                 val config = settings(firstAvailable).apply {
                     if (legacy) putStringSet("stream_extension", setOf("metadata", "audio"))
                     else {
@@ -900,26 +899,34 @@ class ExtensionUnitTest {
                         putString("stream_extension_1", "audio")
                     }
                 }
-                val combine = combine(config, "metadata" to Provider(), "audio" to Provider(listOf(track())))
-                assertEquals(listOf("audio"), combine.loadTrack(track(), false).servers.map { it.extras["stream_ext_id"] })
+                val combine = combine(config, "metadata" to metadata, "audio" to audio)
+                val loaded = combine.loadTrack(track(), false)
+                val ids = loaded.servers.map { it.extras["stream_ext_id"] }
+                assertTrue("legacy=$legacy priority=$firstAvailable ids=$ids", ids.contains("metadata"))
+                if (!firstAvailable) assertTrue("legacy=$legacy ids=$ids", ids.contains("audio"))
+                val metadataServer = loaded.servers.first { it.extras["stream_ext_id"] == "metadata" }
+                combine.loadStreamableMedia(metadataServer, false)
+                assertEquals("metadata-track", metadata.loadedStreamable?.id)
             }
         }
     }
 
     @Test
-    fun excludesMetadataAndUnavailableSelectionsWithoutBlockingLaterBackups() = runTest {
+    fun metadataSelectionAndUnavailableSelectionsDoNotBlockLaterBackups() = runTest {
         val config = settings().apply {
             putString("stream_extension_1", "metadata")
             putString("stream_extension_2", "missing")
             putString("stream_extension_3", "backup")
         }
-        val combine = combine(config, "metadata" to Provider(), "audio" to Provider(), "backup" to Provider(listOf(track(id = "backup"))))
-        assertEquals("backup", combine.loadTrack(track(), false).servers.first().id)
+        val combine = combine(config, "metadata" to Provider(listOf(track(id = "metadata-track"))),
+            "audio" to Provider(), "backup" to Provider(listOf(track(id = "backup"))))
+        val ids = combine.loadTrack(track(), false).servers.map { it.extras["stream_ext_id"] }
+        assertEquals(setOf("metadata", "backup"), ids.toSet())
     }
 
     @Test
     fun absentOrInvalidConfigurationNeverChoosesAnArbitraryProvider() = runTest {
-        for (value in listOf(null, "none", "missing", "metadata")) {
+        for (value in listOf(null, "none", "missing")) {
             val config = settings().apply { putString("stream_extension", value) }
             val combine = combine(config, "metadata" to Provider(), "audio" to Provider(listOf(track())))
             try {
@@ -1266,7 +1273,7 @@ class ExtensionUnitTest {
         } catch (_: IllegalArgumentException) { }
         client.getSettingItems()
         val report = config.getString("combine_diagnostic_report").orEmpty()
-        assertTrue(report, report.contains("Combine Diagnostic Report v1.0.8-dev.4"))
+        assertTrue(report, report.contains("Combine Diagnostic Report v1.0.8-dev.5"))
         assertTrue(report, report.contains("errors classified discovery not found"))
         assertTrue(report, report.contains("deferred search misses"))
         assertTrue(report, report.contains("search duplicate candidates skipped"))
