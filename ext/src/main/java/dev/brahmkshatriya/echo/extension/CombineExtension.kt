@@ -204,7 +204,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.7-dev.1")
+            appendLine("Combine Diagnostic Report v1.0.7-dev.2")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -804,9 +804,15 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val allowAlias = !streamExt.id.equals("soundcloud", true)
         val localized = allowAlias && eastAsian.containsMatchIn(title) && validIsrc(metaTrack.isrc)
         var alias = verifiedAlias(metaTrack, streamExt.id)
+        val baseTitle = if (allowAlias) themeBase(title) else title
+        val shortQuery = baseTitle.takeIf { it != title }.orEmpty()
+        val latinArtist = if (allowAlias) bilingualName(artistName) else null
         val queries = listOf(
             alias?.let { "$it $artistName" }.orEmpty(),
+            if (shortQuery.isNotEmpty()) "$shortQuery $artistName" else "",
+            latinArtist?.let { "$baseTitle $it" }.orEmpty(),
             "$title $artistName",
+            shortQuery,
             if (localized) artistName else "",
             title,
             "$albumTitle $artistName",
@@ -852,7 +858,8 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             val reasons = mutableMapOf<String, Int>()
             val accepted = tracks.filterIndexed { index, candidate ->
                 val reason = matchRejection(candidate, metaTrack, allowTitleVariant = allowAlias, alias = alias) { difference ->
-                    trace("search ISRC_TITLE provider=${streamExt.id} phase=$phase candidate=${index + 1} $difference")
+                    val event = if (difference.startsWith("localizedCredit")) "LOCALIZED_MATCH" else "ISRC_TITLE"
+                    trace("search $event provider=${streamExt.id} phase=$phase candidate=${index + 1} $difference")
                 } ?: return@filterIndexed true
                 count("matching rejected $reason")
                 reasons[reason] = (reasons[reason] ?: 0) + 1
@@ -1081,6 +1088,49 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun titleCore(title: String) = title.replace(creditSuffix, "").replace(" ", "")
 
+    // Keep the original display title and search it too. Strip only trailing theme credits.
+    private val themeCredit = Regex(
+        """(?:\s*[(（【\[]\s*|\s+[-–—]\s+)[^()（）【】\[\]\r\n]{0,120}?(?:片[頭头尾]曲|主[題题]歌|主[題题]曲|插曲|挿入歌|オープニング(?:テーマ)?|エンディング(?:テーマ)?|오프닝|엔딩|주제가|\b(?:opening|ending)\s+(?:theme|song))\s*[)）】\]]?\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun themeBase(title: String): String {
+        val credit = themeCredit.find(title) ?: return title
+        val base = title.substring(0, credit.range.first).trim()
+        return if (base.count { it.isLetterOrDigit() } >= 2) base else title
+    }
+
+    // Only a whole Latin name paired with an East Asian name, in either order.
+    private val bilingual = Regex(
+        """^(?:([\u3400-\u9fff\u3041-\u3096\u30a1-\u30fa\u30fc\uac00-\ud7a3]+)\s*[(（]?([A-Za-z][A-Za-z0-9 .'-]+)[)）]?|([A-Za-z][A-Za-z0-9 .'-]+?)\s*[(（]?([\u3400-\u9fff\u3041-\u3096\u30a1-\u30fa\u30fc\uac00-\ud7a3]+)[)）]?)$"""
+    )
+
+    private fun bilingualName(name: String): String? {
+        val parts = bilingual.matchEntire(name.trim())?.groupValues ?: return null
+        return parts[2].ifBlank { parts[3] }.trim().takeIf { it.count(Char::isLetter) >= 4 }
+    }
+
+    private fun localizedMatch(candidate: Track, wanted: Track, title: String): Boolean {
+        val artist = wanted.artists.firstOrNull()?.name ?: return false
+        val other = candidate.artists.firstOrNull()?.name ?: return false
+        val expected = wanted.duration ?: return false
+        val actual = candidate.duration ?: return false
+        if (expected <= 0 || actual <= 0 || kotlin.math.abs(expected - actual) > 3000L) return false
+        if (validIsrc(wanted.isrc) && validIsrc(candidate.isrc) && !sameIsrc(candidate, wanted)) return false
+        val original = cleanTitle(wanted.title)
+        val base = themeBase(original)
+        val found = themeBase(title)
+        val sameArtist = normalize(artist) == normalize(other)
+        if (sameArtist && base == original && found == title) return false
+        if (normalize(artist).isBlank() || normalize(base).isBlank() || normalize(base) != normalize(found)) return false
+        if (!sameArtist && bilingualName(artist)?.let { normalize(it) } != normalize(other) &&
+            bilingualName(other)?.let { normalize(it) } != normalize(artist)) return false
+        return listOf(candidate.title, wanted.title).none {
+            versionMarkers(it).isNotEmpty() || protectedEdition.containsMatchIn(normalize(it)) ||
+                localizedEdition.containsMatchIn(it)
+        }
+    }
+
     private fun matchRejection(candidate: Track, wanted: Track, allowTitleVariant: Boolean = true, alias: String? = null, report: ((String) -> Unit)? = null): String? {
         val artists = wanted.artists.map { normalize(it.name) }.filter { it.isNotEmpty() }.toSet()
         var title = cleanTitle(candidate.title)
@@ -1097,6 +1147,10 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val collaborationMatches = wantedParts.isNotEmpty() && candidateParts.isNotEmpty() &&
             (wantedGroups.any { it.size > 1 && candidateParts.containsAll(it) } ||
                 candidateGroups.any { it.size > 1 && wantedParts.containsAll(it) })
+        if (allowTitleVariant && !isFile && localizedMatch(candidate, wanted, title)) {
+            report?.invoke("localizedCreditOrArtist=true result=accepted")
+            return null
+        }
         if (artists.isNotEmpty() && !artistMatches && !collaborationMatches && !sameIsrc(candidate, wanted)) return "artist"
         if (isFile && fileArtist in artists) title = title.substringBeforeLast(" - ")
         if (versionMarkers(candidate.title) != versionMarkers(wanted.title)) return "version"
