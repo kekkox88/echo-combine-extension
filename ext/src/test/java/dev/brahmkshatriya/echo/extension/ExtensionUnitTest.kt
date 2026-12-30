@@ -1201,6 +1201,50 @@ class ExtensionUnitTest {
     }
 
     @Test
+    fun aliasTitleMatchesUnknownArtistCreditWithoutIsrc() = runTest {
+        // Test case only: no title or artist name is hardcoded in the matcher.
+        val wanted = track("カーテンコール", "Yuuri", "spotify-example").copy(isrc = "JPABC2400003", duration = 243100L)
+        fun youtube(title: String, artist: String, duration: Long? = 243000L) = Provider().apply {
+            beforeSearch = {
+                results = if (lastQuery == "Curtain Call Yuuri")
+                    listOf(Track("ytm", title, artists = if (artist.isEmpty()) emptyList()
+                        else listOf(Artist("x", artist)), duration = duration))
+                else emptyList()
+            }
+        }
+        val config = settings(true).apply { putString("stream_extension_1", "Youtube_music") }
+        for (title in listOf("Curtain Call", "カーテンコール - Curtain Call")) {
+            for (artist in listOf("Unknown", "")) {
+                val primary = Provider(listOf(wanted.copy(id = "deezer", title = "Curtain Call")))
+                val ytm = youtube(title, artist)
+                val client = combine(config, "metadata" to Provider(), "audio" to primary, "Youtube_music" to ytm)
+                val loaded = client.loadTrack(wanted, false)
+                assertEquals("deezer", loaded.servers.first().id)
+                client.loadStreamableMedia(loaded.servers[1], false)
+                assertEquals("$title/$artist", "ytm", ytm.loadedStreamable?.id)
+            }
+        }
+        val rejected = listOf(
+            youtube("Curtain Call", "Other Artist"),
+            youtube("Curtain Call", "Unknown", duration = 260000L),
+            youtube("Curtain Call (Live)", "Unknown")
+        )
+        for (ytm in rejected) {
+            val primary = Provider(listOf(wanted.copy(id = "deezer", title = "Curtain Call")))
+            val client = combine(config, "metadata" to Provider(), "audio" to primary, "Youtube_music" to ytm)
+            val loaded = client.loadTrack(wanted, false)
+            try {
+                client.loadStreamableMedia(loaded.servers[1], false)
+                fail("Expected rejected candidate")
+            } catch (_: IllegalArgumentException) { }
+            assertNull(ytm.loadedStreamable)
+        }
+        val noAlias = youtube("Curtain Call", "Unknown")
+        val alone = combine(config, "metadata" to Provider(), "audio" to noAlias)
+        assertTrue(alone.loadTrack(wanted, false).streamables.isEmpty())
+    }
+
+    @Test
     fun diagnosticsClassifyDeferredDiscoveryMissAndSkipDuplicateCandidates() = runTest {
         val config = settings(true).apply {
             putBoolean(CombineExtension.KEY_DIAGNOSTICS, true)
@@ -1222,7 +1266,7 @@ class ExtensionUnitTest {
         } catch (_: IllegalArgumentException) { }
         client.getSettingItems()
         val report = config.getString("combine_diagnostic_report").orEmpty()
-        assertTrue(report, report.contains("Combine Diagnostic Report v1.0.8-dev.3"))
+        assertTrue(report, report.contains("Combine Diagnostic Report v1.0.8-dev.4"))
         assertTrue(report, report.contains("errors classified discovery not found"))
         assertTrue(report, report.contains("deferred search misses"))
         assertTrue(report, report.contains("search duplicate candidates skipped"))
