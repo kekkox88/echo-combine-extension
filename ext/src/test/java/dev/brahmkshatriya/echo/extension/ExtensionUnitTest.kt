@@ -79,6 +79,59 @@ class ExtensionUnitTest {
     }
 
     @Test
+    fun fullMixedNameAndSimplifiedCreditsInBothModes() = runTest {
+        val wanted = track("VORTEX(《時光代理人第二季》動畫片頭曲)", "BaishaJAWS").copy(duration = 249048L)
+        val simplified = "VORTEX(《时光代理人第二季》动画片头曲)"
+        val hit = track(simplified, "白鲨JAWS", "verified").copy(duration = 249000L)
+        for (priority in listOf(true, false)) {
+            val provider = Provider().apply {
+                beforeSearch = {
+                    results = if (lastQuery == simplified) listOf(
+                        track(simplified, "黑猫JAWS", "wrong").copy(duration = 249000L),
+                        hit.copy(id = "long", duration = 254000L),
+                        hit.copy(id = "live", title = "VORTEX (Live)"),
+                        hit
+                    ) else emptyList()
+                }
+            }
+            val client = combine(settings(priority), "metadata" to Provider(), "audio" to provider)
+            repeat(2) { assertEquals("verified", client.loadTrack(wanted, false).servers.single().id) }
+            assertEquals(2, provider.searches)
+        }
+    }
+
+    @Test
+    fun romanizationIsGeneralAndRequiresTheEntireName() = runTest {
+        val wanted = track("Moon", "HongMaoBAND").copy(duration = 180000L)
+        val other = track("Moon", "红猫BAND", "cat").copy(duration = 180001L)
+        val audio = Provider(listOf(other))
+        val client = combine(settings(), "metadata" to Provider(), "audio" to audio)
+        assertTrue(client.loadTrack(track("Moon", "GreenBAND").copy(duration = 180000L), false).servers.isEmpty())
+        assertEquals("cat", client.loadTrack(wanted, false).servers.single().id)
+        val reverse = combine(settings(), "metadata" to Provider(), "audio" to Provider(listOf(wanted)))
+        assertEquals("Moon", reverse.loadTrack(other, false).servers.single().id)
+    }
+
+    @Test
+    fun traditionalAndSimplifiedTitlesKeepArtistAndVersionChecks() = runTest {
+        val wanted = track("藍色夢境", "Singer").copy(duration = 180000L)
+        val hit = track("蓝色梦境", "Singer", "same").copy(duration = 180001L)
+        val audio = Provider().apply {
+            beforeSearch = {
+                results = if (lastQuery == "蓝色梦境 Singer") listOf(
+                    hit.copy(id = "wrongArtist", artists = listOf(Artist("wrong", "Other"))),
+                    hit.copy(id = "wrongLength", duration = 185000L),
+                    hit.copy(id = "remix", title = "蓝色梦境 Remix"),
+                    hit
+                ) else emptyList()
+            }
+        }
+        val client = combine(settings(), "metadata" to Provider(), "audio" to audio)
+        assertEquals("same", client.loadTrack(wanted, false).servers.single().id)
+        assertEquals(2, audio.searches)
+    }
+
+    @Test
     fun latinOnlySearchAndTitleRulesStayUnchanged() = runTest {
         val wanted = track("Luce - Serie Opening Theme", "Artista").copy(duration = 200000L)
         val queries = mutableListOf<String>()
