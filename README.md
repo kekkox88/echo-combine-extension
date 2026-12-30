@@ -142,6 +142,8 @@ Combine compares normalized complete titles and artist names. Matching ignores c
 | `Song - Live` | `Song (Live)` | ✅ Accept: punctuation differs, version matches |
 | `Song` — Artist A | `Song` — Artist B | ❌ Reject: artist differs |
 
+Since v1.0.8, ISRC-verified alternate titles learned from one audio provider are shared with the next providers. A provider without ISRC can use that alias, alone or paired with the original title, when artist, duration and version checks also pass. Cross-script artist spellings must be verified equivalent. Deferred searches skip album exploration in the last two seconds of the discovery window, and already rejected duplicate candidates are not evaluated again until a new alias is available.
+
 Matching is based on provider metadata and cannot guarantee the recording behind a stream is correctly labeled.
 
 ## Playback fallback and limitations
@@ -175,6 +177,8 @@ Actual audio formats depend on the provider. A provider may return audio that di
 ## Diagnostic Mode (DEV)
 
 Enable **Diagnostic Mode (DEV)** in Combine settings to record selected providers, search queries, tabs, pages, matching candidates, album attempts, and stream results. When no playable streams are found, these details can appear in Echo's error report.
+
+`ALIAS_SHARED` reports an alternate title shared between providers. Discovery failures are classified as `discovery not found` or `configuration`, and deferred search misses are counted separately.
 
 Open Diagnostic Report to select and copy recent diagnostic logs. Reopen settings to refresh the report.
 
