@@ -79,6 +79,53 @@ class ExtensionUnitTest {
     }
 
     @Test
+    fun providerArtistAliasTriggersTargetedSearchWithoutRelaxingIdentity() = runTest {
+        val wanted = track("Signal(《動畫劇》片頭曲)", "HongMaoBAND").copy(duration = 180000L)
+        val native = track("Signal", "红猫BAND", "correct").copy(duration = 180000L)
+        for (priority in listOf(true, false)) {
+            val queries = mutableListOf<String>()
+            val provider = Provider().apply {
+                beforeSearch = {
+                    queries.add(lastQuery.orEmpty())
+                    results = when (lastQuery) {
+                        "Signal HongMaoBAND" -> listOf(
+                            track("Other", "绿猫BAND", "similar"),
+                            track("Other", "红猫BAND", "other")
+                        )
+                        "Signal 红猫BAND" -> listOf(
+                            native.copy(id = "wrongLength", duration = 184000L),
+                            native.copy(id = "wrongVersion", title = "Signal (Live)"),
+                            native.copy(id = "wrongArtist", artists = listOf(Artist("wrong", "绿猫BAND"))),
+                            native
+                        )
+                        else -> emptyList()
+                    }
+                }
+            }
+            val client = combine(settings(priority), "metadata" to Provider(), "audio" to provider)
+            assertEquals("correct", client.loadTrack(wanted, false).servers.single().id)
+            assertEquals(listOf("Signal HongMaoBAND", "Signal 红猫BAND"), queries)
+            assertEquals(1, provider.trackLoads)
+        }
+    }
+
+    @Test
+    fun localizedAlbumTitleIsRankedAndOpenedBeforeBroadQueries() = runTest {
+        val wanted = track("Signal(《動畫劇》片頭曲)", "HongMaoBAND").copy(
+            duration = 180000L, album = Album("source", "《動畫劇》原聲帶"))
+        val provider = AlbumProvider().apply {
+            searchFeed = listOf<Shelf>(
+                Shelf.Lists.Items("albums", "Albums", listOf(Album("localized", "《动画剧》原声带")))
+            ).toFeed()
+            tracks = listOf(track("Signal", "红猫BAND", "correct").copy(duration = 180000L))
+        }
+        val client = combine(settings(), "metadata" to Provider(), "audio" to provider)
+        assertEquals("correct", client.loadTrack(wanted, false).servers.single().id)
+        assertEquals(listOf("localized"), provider.opened)
+        assertEquals(1, provider.searches)
+    }
+
+    @Test
     fun fullMixedNameAndSimplifiedCreditsInBothModes() = runTest {
         val wanted = track("VORTEX(《時光代理人第二季》動畫片頭曲)", "BaishaJAWS").copy(duration = 249048L)
         val simplified = "VORTEX(《时光代理人第二季》动画片头曲)"
