@@ -23,7 +23,7 @@ Combine supports up to **10 stream providers + 1 metadata provider**, for a tota
 - One preferred audio provider and up to nine alternative audio providers.
 - Dynamic provider configuration with progressive slot visibility up to the 10th stream provider.
 - **Priority Mode**: search in priority order and stop at the first playable match.
-- **Multi-provider mode**: search configured providers sequentially and collect matching streams.
+- **Classic Mode** runs up to four provider searches concurrently and preserves provider order.
 - **Universal audio discovery**: up to six search queries, available search tabs, and paginated results.
 - **Album fallback**: inspect matching album candidates when direct track searches fail.
 - Strict title, artist, and recording-version matching to reduce wrong-track playback.
@@ -110,7 +110,7 @@ Additional stream provider slots appear progressively as previous slots are conf
 | Mode | Behavior |
 | --- | --- |
 | **Priority ON** | Search sequentially by priority; stop at the first playable match; keep alternative providers available for manual selection. |
-| **Priority OFF** | Search configured providers sequentially; return matching streams ordered by provider priority and quality. |
+| **Priority OFF** | Classic Mode (default) searches up to four providers concurrently and orders results by priority and quality. |
 
 **Priority means highest priority, not fastest network response.**
 
@@ -128,7 +128,7 @@ Combine tries up to six distinct, nonempty searches based on available metadata:
 5. Simplified track title
 6. Artist name
 
-For each query, it inspects the default and available non-sort search tabs, with up to three pages per tab. Direct track matches are preferred. If none yields playable audio, Combine can inspect up to eight discovered album candidates and search their track listings, when supported by the provider.
+For each query, it inspects the default and available non-sort search tabs, with up to three pages per tab. Combine tries the first two distinct queries before opening an album. It prioritizes exact album titles and ranks later results alongside earlier candidates. If none yields playable audio, Combine can inspect up to eight discovered album candidates and search their track listings, when supported by the provider.
 
 ### Matching rules
 
@@ -141,6 +141,10 @@ Combine compares normalized complete titles and artist names. Matching ignores c
 | `Song (Acoustic)` | `Song` | ❌ Reject: version differs |
 | `Song - Live` | `Song (Live)` | ✅ Accept: punctuation differs, version matches |
 | `Song` — Artist A | `Song` — Artist B | ❌ Reject: artist differs |
+
+Since v1.0.6, Combine can accept differences in spacing or recognized credits when a valid ISRC matches, artists are compatible and both durations are within three seconds. This exception excludes SoundCloud and protected version labels.
+
+Since v1.0.7, CJK metadata can also use validated localized title aliases, alternate artist spellings, traditional/simplified Chinese normalization, and recognized trailing anime/theme credits. Localized matches require compatible artist and title evidence, durations within three seconds, no conflicting valid ISRCs, and no protected version labels. Cross-script title aliases require a verified ISRC; the existing Latin-only matching rules and SoundCloud safeguards remain unchanged. Android ICU transliteration is available on API 29+; older devices retain the supported matching rules without that conversion. Localized discovery can try extra queries within the existing provider deadline, but unavailable recordings are not substituted with different editions.
 
 Since v1.0.8, ISRC-verified alternate titles learned from one audio provider are shared with the next providers. A provider without ISRC can use that alias, alone or paired with the original title, when artist, duration and version checks also pass. Cross-script artist spellings must be verified equivalent; a bare native-script artist credit can match the Latin credit of the same act only with an exact title, no candidate ISRC, and a duration within three seconds. Album tracks without an artist credit use the album artist for matching. A candidate credited only as `Unknown` (or with no artist) can match an ISRC-verified alternate title when it has no ISRC and its duration is within three seconds. Deferred searches skip album exploration in the last two seconds of the discovery window, and already rejected duplicate candidates are not evaluated again until a new alias is available.
 
@@ -178,7 +182,7 @@ Actual audio formats depend on the provider. A provider may return audio that di
 
 Enable **Diagnostic Mode (DEV)** in Combine settings to record selected providers, search queries, tabs, pages, matching candidates, album attempts, and stream results. When no playable streams are found, these details can appear in Echo's error report.
 
-`ALIAS_SHARED` reports an alternate title shared between providers. `REJECT` lines include the candidate title, artists, and duration. Discovery failures are classified as `discovery not found` or `configuration`, and deferred search misses are counted separately.
+The report distinguishes cache waits (`CACHE_WAIT`) from waits for a Classic search slot (`SLOT_WAIT`). `ISRC_TITLE` records title comparison details for matching recording codes. `LOCALIZED_DISCOVERY`, `LOCALIZED_MATCH`, `LOCALIZED_ARTIST_ALIAS` and `LOCALIZED_ARTIST_QUERY` report localized discovery and matching. `ALIAS_SHARED` reports an alternate title shared between providers. `REJECT` lines include the candidate title, artists, and duration. Discovery failures are classified as `discovery not found` or `configuration`, and deferred search misses are counted separately. Classic Mode waits for all configured searches, so slow providers can still delay results.
 
 Open Diagnostic Report to select and copy recent diagnostic logs. Reopen settings to refresh the report.
 
@@ -243,7 +247,7 @@ Local debug builds use Android's debug signing configuration. Signing keys can d
 | [`test.yml`](.github/workflows/test.yml) — **tests** | Manual run | Additional checks and extension JAR build. |
 | [`autoassign.yml`](.github/workflows/autoassign.yml) | New/reopened issues and pull requests | Assign unassigned items according to repository configuration. |
 
-**Release publication is manual:** download the stable workflow artifact, extract its `.eapk`, then create a GitHub Release (for example `v1.0.4`) targeting `main` and attach the `.eapk` asset. The workflow does not automatically publish GitHub Releases.
+**Release publication is manual:** download the stable workflow artifact, extract its `.eapk`, then create a GitHub Release (for example `v1.0.8`) targeting `main` and attach the `.eapk` asset. The workflow does not automatically publish GitHub Releases.
 
 ## Credits
 
