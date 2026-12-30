@@ -1164,6 +1164,28 @@ class ExtensionUnitTest {
     }
 
     @Test
+    fun sameTitleNativeArtistCreditMatchesOnlyWithTightDurationAndNoIsrc() = runTest {
+        // Test case only: no title or artist name is hardcoded in the matcher.
+        val wanted = track("夜空", "Hoshi", "spotify-example").copy(isrc = "JPABC2400002", duration = 240500L)
+        fun candidate(id: String, artist: String = "星", title: String = "夜空",
+                      isrc: String? = null, duration: Long? = 240000L) =
+            track(title, artist, id).copy(isrc = isrc, duration = duration)
+        val wrongArtist = candidate("wrong-artist", artist = "Other Singer")
+        val wrongDuration = candidate("wrong-duration", duration = 250000L)
+        val wrongIsrc = candidate("wrong-isrc", isrc = "JPABC2409999")
+        val wrongVersion = candidate("wrong-version", title = "夜空 (Live)")
+        val correct = candidate("correct")
+        for (priority in listOf(true, false)) {
+            val audio = Provider(listOf(wrongArtist, wrongDuration, wrongIsrc, wrongVersion, correct))
+            val combine = combine(settings(priority), "metadata" to Provider(), "audio" to audio)
+            assertEquals("correct", combine.loadTrack(wanted, false).servers.single().id)
+        }
+        val withoutIsrc = combine(settings(false), "metadata" to Provider(),
+            "audio" to Provider(listOf(correct)))
+        assertTrue(withoutIsrc.loadTrack(wanted.copy(isrc = null), false).streamables.isEmpty())
+    }
+
+    @Test
     fun diagnosticsClassifyDeferredDiscoveryMissAndSkipDuplicateCandidates() = runTest {
         val config = settings(true).apply {
             putBoolean(CombineExtension.KEY_DIAGNOSTICS, true)
@@ -1185,7 +1207,7 @@ class ExtensionUnitTest {
         } catch (_: IllegalArgumentException) { }
         client.getSettingItems()
         val report = config.getString("combine_diagnostic_report").orEmpty()
-        assertTrue(report, report.contains("Combine Diagnostic Report v1.0.8-dev.1"))
+        assertTrue(report, report.contains("Combine Diagnostic Report v1.0.8-dev.2"))
         assertTrue(report, report.contains("errors classified discovery not found"))
         assertTrue(report, report.contains("deferred search misses"))
         assertTrue(report, report.contains("search duplicate candidates skipped"))
