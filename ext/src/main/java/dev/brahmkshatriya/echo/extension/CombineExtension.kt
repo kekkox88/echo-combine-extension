@@ -210,7 +210,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.8-dev.1")
+            appendLine("Combine Diagnostic Report v1.0.8-dev.2")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -1213,10 +1213,24 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         return actual == aliasCompact + wantedCompact || actual == wantedCompact + aliasCompact
     }
 
+    // A bare native-script artist can differ from the Latin credit of the same act.
+    // Accept that only when the metadata ISRC is valid, the candidate has no ISRC,
+    // the credits use different scripts, and both durations are within three seconds.
+    private fun scriptArtistCompatible(wanted: Track, candidate: Track): Boolean {
+        if (!validIsrc(wanted.isrc) || !candidate.isrc.isNullOrBlank()) return false
+        val a = wanted.artists.firstOrNull()?.name ?: return false
+        val b = candidate.artists.firstOrNull()?.name ?: return false
+        if (!differentScripts(a, b)) return false
+        val expected = wanted.duration ?: return false
+        val actual = candidate.duration ?: return false
+        return expected > 0 && actual > 0 && kotlin.math.abs(expected - actual) <= 3000L
+    }
+
     private fun crossArtistCompatible(wanted: Track, candidate: Track): Boolean {
         val a = wanted.artists.firstOrNull()?.name ?: return false
         val b = candidate.artists.firstOrNull()?.name ?: return false
-        return normalize(a) == normalize(b) || localizedArtistEquivalent(a, b)
+        return normalize(a) == normalize(b) || localizedArtistEquivalent(a, b) ||
+            scriptArtistCompatible(wanted, candidate)
     }
 
     private fun matches(candidate: Track, wanted: Track, provider: String): Boolean =
@@ -1357,9 +1371,18 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val aliasComposite = candidate.isrc.isNullOrBlank() && validIsrc(wanted.isrc) &&
             aliasTitleMatches(alias, normalize(title), wantedClean)
         val crossTitle = allowTitleVariant && (differentScripts(wantedClean, normalize(title)) || aliasComposite)
-        val crossArtist = crossTitle && localizedArtistEquivalent(
-            wanted.artists.firstOrNull()?.name.orEmpty(), candidate.artists.firstOrNull()?.name.orEmpty())
-        if (artists.isNotEmpty() && !artistMatches && !collaborationMatches && !sameIsrc(candidate, wanted) && !crossArtist) return "artist"
+        val crossArtist = crossTitle && (localizedArtistEquivalent(
+            wanted.artists.firstOrNull()?.name.orEmpty(), candidate.artists.firstOrNull()?.name.orEmpty()) ||
+            scriptArtistCompatible(wanted, candidate))
+        // A bare native-script artist credit can replace the Latin credit of the same act.
+        // Accept this only for an exact title with no version labels and a close duration.
+        val plainEdition = listOf(candidate.title, wanted.title).none {
+            versionMarkers(it).isNotEmpty() || protectedEdition.containsMatchIn(normalize(it)) ||
+                localizedEdition.containsMatchIn(it)
+        }
+        val scriptCredit = allowTitleVariant && !isFile && wantedClean.isNotEmpty() &&
+            normalize(title) == wantedClean && plainEdition && scriptArtistCompatible(wanted, candidate)
+        if (artists.isNotEmpty() && !artistMatches && !collaborationMatches && !sameIsrc(candidate, wanted) && !crossArtist && !scriptCredit) return "artist"
         if (isFile && fileArtist in artists) title = title.substringBeforeLast(" - ")
         if (versionMarkers(candidate.title) != versionMarkers(wanted.title)) return "version"
         val wantedTitle = normalize(cleanTitle(wanted.title))
