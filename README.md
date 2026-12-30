@@ -144,6 +144,8 @@ Combine compares normalized complete titles and artist names. Matching ignores c
 
 Since v1.0.6, Combine can accept differences in spacing or recognized credits when a valid ISRC matches, artists are compatible and both durations are within three seconds. This exception excludes SoundCloud and protected version labels.
 
+Since v1.0.7, CJK metadata can also use validated localized title aliases, alternate artist spellings, traditional/simplified Chinese normalization, and recognized trailing anime/theme credits. Localized matches require compatible artist and title evidence, durations within three seconds, no conflicting valid ISRCs, and no protected version labels. Cross-script title aliases require a verified ISRC; the existing Latin-only matching rules and SoundCloud safeguards remain unchanged. Android ICU transliteration is available on API 29+; older devices retain the supported matching rules without that conversion. Localized discovery can try extra queries within the existing provider deadline, but unavailable recordings are not substituted with different editions.
+
 Matching is based on provider metadata and cannot guarantee the recording behind a stream is correctly labeled.
 
 ## Playback fallback and limitations
@@ -178,7 +180,7 @@ Actual audio formats depend on the provider. A provider may return audio that di
 
 Enable **Diagnostic Mode (DEV)** in Combine settings to record selected providers, search queries, tabs, pages, matching candidates, album attempts, and stream results. When no playable streams are found, these details can appear in Echo's error report.
 
-The report distinguishes cache waits (`CACHE_WAIT`) from waits for a Classic search slot (`SLOT_WAIT`). `ISRC_TITLE` records title comparison details for matching recording codes. Classic Mode waits for all configured searches, so slow providers can still delay results.
+The report distinguishes cache waits (`CACHE_WAIT`) from waits for a Classic search slot (`SLOT_WAIT`). `ISRC_TITLE` records title comparison details for matching recording codes. `LOCALIZED_DISCOVERY`, `LOCALIZED_MATCH`, `LOCALIZED_ARTIST_ALIAS` and `LOCALIZED_ARTIST_QUERY` report localized discovery and matching. Classic Mode waits for all configured searches, so slow providers can still delay results.
 
 Open Diagnostic Report to select and copy recent diagnostic logs. Reopen settings to refresh the report.
 
@@ -243,7 +245,7 @@ Local debug builds use Android's debug signing configuration. Signing keys can d
 | [`test.yml`](.github/workflows/test.yml) — **tests** | Manual run | Additional checks and extension JAR build. |
 | [`autoassign.yml`](.github/workflows/autoassign.yml) | New/reopened issues and pull requests | Assign unassigned items according to repository configuration. |
 
-**Release publication is manual:** download the stable workflow artifact, extract its `.eapk`, then create a GitHub Release (for example `v1.0.6`) targeting `main` and attach the `.eapk` asset. The workflow does not automatically publish GitHub Releases.
+**Release publication is manual:** download the stable workflow artifact, extract its `.eapk`, then create a GitHub Release (for example `v1.0.7`) targeting `main` and attach the `.eapk` asset. The workflow does not automatically publish GitHub Releases.
 
 ## Credits
 

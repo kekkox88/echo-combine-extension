@@ -204,7 +204,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.6")
+            appendLine("Combine Diagnostic Report v1.0.7")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -801,29 +801,81 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val artistName = metaTrack.artists.firstOrNull()?.name.orEmpty()
         val title = cleanTitle(metaTrack.title)
         val albumTitle = metaTrack.album?.title.orEmpty()
+        val allowAlias = !streamExt.id.equals("soundcloud", true)
+        val localized = allowAlias && eastAsian.containsMatchIn(title) && validIsrc(metaTrack.isrc)
+        val localizedDiscovery = allowAlias && (eastAsian.containsMatchIn(title) || eastAsian.containsMatchIn(artistName))
+        var alias = verifiedAlias(metaTrack, streamExt.id)
+        val baseTitle = if (allowAlias && eastAsian.containsMatchIn(title)) themeBase(title) else title
+        val shortQuery = baseTitle.takeIf { it != title }.orEmpty()
+        val latinArtist = if (allowAlias) bilingualName(artistName) else null
+        // A Latin fragment is for discovery only. Always verify the complete name.
+        val simplified = if (allowAlias && han.containsMatchIn(title))
+            converted(simplifier, title)?.takeIf { it != title }.orEmpty() else ""
+        val tail = if (localizedDiscovery)
+            Regex("""[a-z]([A-Z]{4,})$""").find(artistName)?.groupValues?.get(1) else null
+        val simpleAlbum = if (localizedDiscovery && han.containsMatchIn(albumTitle))
+            converted(simplifier, albumTitle)?.takeIf { it != albumTitle }.orEmpty() else ""
+        val splitArtist = tail?.let { artistName.dropLast(it.length).trim() + " " + it }
+        if (localizedDiscovery) trace("search LOCALIZED_DISCOVERY provider=${streamExt.id} romanizer=${romanizer != null} simplifier=${simplifier != null}")
         val queries = listOf(
+            alias?.let { "$it $artistName" }.orEmpty(),
+            if (shortQuery.isNotEmpty()) "$shortQuery $artistName" else "",
+            if (shortQuery.isNotEmpty()) simplified else "",
+            tail?.let { "$baseTitle $it" }.orEmpty(),
+            latinArtist?.let { "$baseTitle $it" }.orEmpty(),
+            simpleAlbum,
+            splitArtist?.let { "$baseTitle $it" }.orEmpty(),
             "$title $artistName",
+            shortQuery,
+            if (localized) artistName else "",
+            if (shortQuery.isEmpty() && simplified.isNotEmpty()) "$simplified $artistName" else "",
             title,
             "$albumTitle $artistName",
             albumTitle,
             title.substringBeforeLast(" - ", title),
+            tail.orEmpty(),
             artistName
         ).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         val seenTracks = mutableSetOf<String>()
+        val tried = mutableSetOf<String>()
         val checkedCandidates = mutableSetOf<String>()
         val albums = linkedMapOf<String, Pair<Int, Album>>()
         val wantedAlbum = normalize(albumTitle)
         val wantedTitle = normalize(title)
         val wantedArtists = metaTrack.artists.map { normalize(it.name) }.filter { it.isNotBlank() }.toSet()
+        val nativeArtistAliases = linkedSetOf<String>()
+        val seenArtistSpellings = mutableSetOf<String>()
+        val triedArtistAliases = mutableSetOf<String>()
+        var aliasSearches = 0
+
+        // Collect a complete, verified alternate spelling from the provider itself.
+        // These names are used only for discovery, never to override the matcher.
+        fun collectArtistAlias(artist: Artist) {
+            if (!localizedDiscovery || nativeArtistAliases.size >= 2 || artist.name.length > 80) return
+            val alternate = normalize(artist.name)
+            if (alternate.isBlank() || alternate == normalize(artistName)) return
+            if (seenArtistSpellings.size >= 256 || !seenArtistSpellings.add(alternate)) return
+            if (nativeArtistAliases.any { normalize(it) == alternate }) return
+            if (!localizedArtistEquivalent(artistName, artist.name)) return
+            if (nativeArtistAliases.add(artist.name)) {
+                count("search localized artist aliases")
+                trace("search LOCALIZED_ARTIST_ALIAS provider=${streamExt.id} count=${nativeArtistAliases.size}")
+            }
+        }
+
         fun collectAlbum(album: Album) {
             val name = normalize(album.title)
             val score = when {
                 name.isBlank() -> return
                 name == wantedAlbum -> 4
+                localizedDiscovery && wantedAlbum.isNotBlank() &&
+                    simplifiedEquivalent(album.title, albumTitle) -> 4
                 name == wantedTitle -> 3
+                localizedDiscovery && simplifiedEquivalent(album.title, title) -> 3
                 wantedAlbum.length >= 5 && (name.startsWith("$wantedAlbum ") ||
                     (name.length >= 5 && wantedAlbum.startsWith("$name "))) -> 2
-                album.artists.any { normalize(it.name) in wantedArtists } -> 1
+                album.artists.any { normalize(it.name) in wantedArtists ||
+                    (localizedDiscovery && localizedArtistEquivalent(artistName, it.name)) } -> 1
                 else -> 0
             }
             if ((albums[album.id]?.first ?: -1) >= score) return
@@ -845,8 +897,9 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         fun rankedMatches(tracks: List<Track>, phase: String): List<Track> {
             val reasons = mutableMapOf<String, Int>()
             val accepted = tracks.filterIndexed { index, candidate ->
-                val reason = matchRejection(candidate, metaTrack, allowTitleVariant = !streamExt.id.equals("soundcloud", true)) { difference ->
-                    trace("search ISRC_TITLE provider=${streamExt.id} phase=$phase candidate=${index + 1} $difference")
+                val reason = matchRejection(candidate, metaTrack, allowTitleVariant = allowAlias, alias = alias) { difference ->
+                    val event = if (difference.startsWith("localizedCredit")) "LOCALIZED_MATCH" else "ISRC_TITLE"
+                    trace("search $event provider=${streamExt.id} phase=$phase candidate=${index + 1} $difference")
                 } ?: return@filterIndexed true
                 count("matching rejected $reason")
                 reasons[reason] = (reasons[reason] ?: 0) + 1
@@ -864,10 +917,11 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             return accepted.sortedByDescending { sameIsrc(it, metaTrack) }
         }
 
-        suspend fun direct(queryIndex: Int): Track? {
-            val query = queries[queryIndex]
-            note("Query ${queryIndex + 1}/${queries.size}: $query")
-            trace("search QUERY provider=${streamExt.id} index=${queryIndex + 1}/${queries.size}")
+        suspend fun direct(queryIndex: Int, query: String): Track? {
+            if (!tried.add(query)) return null
+            val label = if (queryIndex < 0) "alias" else "${queryIndex + 1}/${queries.size}"
+            note("Query $label: $query")
+            trace("search QUERY provider=${streamExt.id} index=$label")
             val feed = diagnose("Search feed") { searchClient.loadSearchFeed(query) }
             if (feed == null) {
                 note("Search feed unavailable")
@@ -919,6 +973,11 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                             else -> emptyList()
                         }
                     }
+                    if (localizedDiscovery) {
+                        media.filterIsInstance<Artist>().forEach(::collectArtistAlias)
+                        media.filterIsInstance<Track>().forEach { it.artists.forEach(::collectArtistAlias) }
+                        media.filterIsInstance<Album>().forEach { it.artists.forEach(::collectArtistAlias) }
+                    }
                     media.filterIsInstance<Album>().forEach { album ->
                         collectAlbum(album)
                     }
@@ -930,7 +989,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                         val fingerprint = listOf(candidate.id, candidate.title, candidate.artists.map { it.name }, candidate.duration, candidate.isrc).toString()
                         checkedCandidates.add(fingerprint).also { if (!it) count("search duplicate candidates") }
                     }
-                    val matchedCandidates = rankedMatches(candidates, "query${queryIndex + 1}/${tab?.id ?: "default"}")
+                    val matchedCandidates = rankedMatches(candidates, "query$label/${tab?.id ?: "default"}")
                     trace("search CANDIDATES provider=${streamExt.id} tab=${tab?.id ?: "default"} count=${candidates.size} matched=${matchedCandidates.size}")
                     for (candidate in matchedCandidates) {
                         if (!seenTracks.add(candidate.id)) continue
@@ -1002,25 +1061,91 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             return null
         }
 
-        // Try title + artist and title alone before spending time on album pages.
+        // Search the provider's spelling immediately rather than exhausting the generic
+        // queries first; keep the same overall timeout and cap added searches.
+        suspend fun tryArtistAliases(): Track? {
+            for (nativeName in nativeArtistAliases.toList()) {
+                if (!triedArtistAliases.add(nativeName)) continue
+                val variants = listOf(
+                    "$baseTitle $nativeName",
+                    if (simplified.isNotEmpty()) "$simplified $nativeName" else ""
+                ).filter { it.isNotBlank() }.distinct()
+                for (query in variants) {
+                    if (query in tried) continue
+                    if (aliasSearches >= 2 || !canExplore()) return null
+                    aliasSearches++
+                    trace("search LOCALIZED_ARTIST_QUERY provider=${streamExt.id} attempt=$aliasSearches")
+                    direct(-1, query)?.let { return it }
+                    fallback(minimum = 4, limit = 1)?.let { return it }
+                }
+            }
+            return null
+        }
+
+        // A concurrent provider may have verified a title while this search was running.
+        suspend fun tryNewAlias(): Track? {
+            if (!localized || alias != null) return null
+            val learned = verifiedAlias(metaTrack, streamExt.id) ?: return null
+            if (!canExplore()) return null
+            alias = learned
+            checkedCandidates.clear()
+            trace("search ALIAS_READY provider=${streamExt.id}")
+            return direct(-1, "$learned $artistName".trim())
+        }
+        if (alias != null) trace("search ALIAS_QUERY provider=${streamExt.id}")
+
         for (index in queries.indices) {
             if (!canExplore()) return@tryProvider null
-            direct(index)?.let { return@tryProvider it }
+            tryNewAlias()?.let { return@tryProvider it }
+            direct(index, queries[index])?.let { return@tryProvider it }
+            if (localizedDiscovery) {
+                tryArtistAliases()?.let { return@tryProvider it }
+                fallback(minimum = 4, limit = 1)?.let { return@tryProvider it }
+            }
             if (index == 1) fallback(minimum = 3, limit = 1)?.let { return@tryProvider it }
         }
+        tryNewAlias()?.let { return@tryProvider it }
         fallback(minimum = 0, limit = 8)?.let { return@tryProvider it }
+        tryNewAlias()?.let { return@tryProvider it }
         note("No playable match found after ${queries.size} search strategies")
         null
     }
 
-    private fun sameIsrc(candidate: Track, wanted: Track): Boolean {
-        fun code(value: String?) = value.orEmpty().replace("-", "").trim().uppercase(Locale.ROOT)
-        val expected = code(wanted.isrc)
-        return expected.matches(Regex("[A-Z]{2}[A-Z0-9]{3}[0-9]{7}")) && expected == code(candidate.isrc)
+    private val isrcPattern = Regex("[A-Z]{2}[A-Z0-9]{3}[0-9]{7}")
+    private fun code(value: String?) = value.orEmpty().replace("-", "").trim().uppercase(Locale.ROOT)
+    private fun validIsrc(value: String?) = isrcPattern.matches(code(value))
+    private fun sameIsrc(candidate: Track, wanted: Track): Boolean =
+        validIsrc(wanted.isrc) && code(wanted.isrc) == code(candidate.isrc)
+
+    // Detect script changes without guessing kanji readings or translating titles.
+    private val eastAsian = Regex("[\\u3040-\\u30ff\\u3400-\\u9fff\\uf900-\\ufaff\\u1100-\\u11ff\\u3130-\\u318f\\uac00-\\ud7af\\uff66-\\uff9f]")
+    private val localizedEdition = Regex("""リミックス|ライブ|ライヴ|カバー|アコースティック|インスト|バージョン|伴奏|现场|現場|翻唱|混音|重制|重製|라이브|리믹스|커버|버전|어쿠스틱|\b(?:tv size|short ver|ver|sped up|alternate|re recording)\b""", RegexOption.IGNORE_CASE)
+
+    private fun differentScripts(a: String, b: String): Boolean =
+        eastAsian.containsMatchIn(a) != eastAsian.containsMatchIn(b) &&
+            a.any { it.isLetter() } && b.any { it.isLetter() }
+
+    // Only consult fresh, identity-validated entries for this exact metadata track.
+    // A provider with missing ISRC can consume an alias but cannot teach one.
+    private fun verifiedAlias(wanted: Track, provider: String): String? {
+        if (provider.equals("soundcloud", true) || !validIsrc(wanted.isrc)) return null
+        val source = settings.getString(KEY_METADATA_EXT)
+        val now = System.nanoTime()
+        val entries = synchronized(searchCache) {
+            searchCache.filter { (key, entry) ->
+                key.metadataProvider == source && key.id == wanted.id &&
+                    !key.provider.id.equals("soundcloud", true) &&
+                    now - entry.created < 300_000_000_000L
+            }.values.map { it.candidate }
+        }
+        return entries.filter { sameIsrc(it, wanted) && differentScripts(it.title, wanted.title) &&
+            matchRejection(it, wanted) == null }
+            .map { cleanTitle(it.title) }.distinctBy { normalize(it) }.singleOrNull()
     }
 
     private fun matches(candidate: Track, wanted: Track, provider: String): Boolean =
-        matchRejection(candidate, wanted, allowTitleVariant = !provider.equals("soundcloud", true)) == null
+        matchRejection(candidate, wanted, allowTitleVariant = !provider.equals("soundcloud", true),
+            alias = verifiedAlias(wanted, provider)) == null
 
     // Split explicit collaboration separators before normalization, never substrings.
     private val collaborationSeparator = Regex("\\s+(?:feat\\.?|ft\\.?|with|x)\\s+|\\s*[&,]\\s*", RegexOption.IGNORE_CASE)
@@ -1033,7 +1158,106 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun titleCore(title: String) = title.replace(creditSuffix, "").replace(" ", "")
 
-    private fun matchRejection(candidate: Track, wanted: Track, allowTitleVariant: Boolean = true, report: ((String) -> Unit)? = null): String? {
+    // Keep the original display title and search it too. Strip only trailing theme credits.
+    private val themeCredit = Regex(
+        """(?:\s*[(（【\[]\s*|\s+[-–—]\s+)[^()（）【】\[\]\r\n]{0,120}?(?:片[頭头尾]曲|主[題题]歌|主[題题]曲|宣[傳传]曲|插曲|挿入歌|オープニング(?:テーマ)?|エンディング(?:テーマ)?|오프닝|엔딩|주제가|\b(?:opening|ending)\s+(?:theme|song))\s*[)）】\]]?\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun themeBase(title: String): String {
+        val credit = themeCredit.find(title) ?: return title
+        val base = title.substring(0, credit.range.first).trim()
+        return if (base.count { it.isLetterOrDigit() } >= 2) base else title
+    }
+
+    // Only a whole Latin name paired with an East Asian name, in either order.
+    private val bilingual = Regex(
+        """^(?:([\u3400-\u9fff\u3041-\u3096\u30a1-\u30fa\u30fc\uac00-\ud7a3]+)\s*[(（]?([A-Za-z][A-Za-z0-9 .'-]+)[)）]?|([A-Za-z][A-Za-z0-9 .'-]+?)\s*[(（]?([\u3400-\u9fff\u3041-\u3096\u30a1-\u30fa\u30fc\uac00-\ud7a3]+)[)）]?)$"""
+    )
+
+    private fun bilingualName(name: String): String? {
+        if (!eastAsian.containsMatchIn(name)) return null
+        val parts = bilingual.matchEntire(name.trim())?.groupValues ?: return null
+        return parts[2].ifBlank { parts[3] }.trim().takeIf { it.count(Char::isLetter) >= 4 }
+    }
+
+    // Android provides ICU from API 29. JVM tests use ICU4J. On older devices
+    // retain the original search and matching rules if ICU is unavailable.
+    private class ScriptConverter(id: String) {
+        private val type = sequenceOf("android.icu", "com.ibm.icu").mapNotNull { prefix ->
+            try { Class.forName("$prefix.text.Transliterator") }
+            catch (_: ClassNotFoundException) { null }
+        }.first()
+        private val instance = type.getMethod("getInstance", String::class.java).invoke(null, id)
+        private val convert = type.getMethod("transliterate", String::class.java)
+        @Synchronized fun apply(text: String): String = convert.invoke(instance, text) as String
+    }
+
+    private fun converter(id: String) = lazy {
+        try { ScriptConverter(id) } catch (_: Exception) { null } catch (_: LinkageError) { null }
+    }
+
+    private val romanizer by converter("Han-Latin")
+    private val simplifier by converter("Traditional-Simplified")
+    private val han = Regex("""[\u3400-\u9fff]""")
+    private val latinName = Regex("""[a-z][a-z0-9 ]+""")
+
+    private fun converted(engine: ScriptConverter?, value: String): String? =
+        try { engine?.apply(value) } catch (_: Exception) { null }
+
+    private fun romanizedArtist(native: String, latin: String): Boolean {
+        if (native.length > 80 || !han.containsMatchIn(native)) return false
+        val fragment = bilingualName(native)?.let { normalize(it).replace(" ", "") } ?: return false
+        val expected = normalize(latin)
+        if (!latinName.matches(expected) || expected.count(Char::isLetter) < 6) return false
+        val compact = expected.replace(" ", "")
+        if (!compact.startsWith(fragment) && !compact.endsWith(fragment)) return false
+        val full = converted(romanizer, native) ?: return false
+        return normalize(full).replace(" ", "") == compact
+    }
+
+    private fun localizedArtistEquivalent(a: String, b: String): Boolean {
+        val x = normalize(a)
+        val y = normalize(b)
+        if (x.isBlank() || y.isBlank()) return false
+        return x == y || simplifiedEquivalent(a, b) || bilingualName(a)?.let { normalize(it) } == y ||
+            bilingualName(b)?.let { normalize(it) } == x ||
+            romanizedArtist(a, b) || romanizedArtist(b, a)
+    }
+
+    private fun simplifiedEquivalent(a: String, b: String): Boolean {
+        if (!han.containsMatchIn(a) || !han.containsMatchIn(b)) return false
+        val x = converted(simplifier, a)?.let { normalize(it) } ?: return false
+        val y = converted(simplifier, b)?.let { normalize(it) } ?: return false
+        return x.isNotBlank() && x == y
+    }
+
+    private fun localizedMatch(candidate: Track, wanted: Track, title: String): Boolean {
+        val artist = wanted.artists.firstOrNull()?.name ?: return false
+        val other = candidate.artists.firstOrNull()?.name ?: return false
+        // Preserve the existing matcher verbatim for pairs with no CJK metadata.
+        if (!eastAsian.containsMatchIn(wanted.title) && !eastAsian.containsMatchIn(candidate.title) &&
+            !eastAsian.containsMatchIn(artist) && !eastAsian.containsMatchIn(other)) return false
+        val expected = wanted.duration ?: return false
+        val actual = candidate.duration ?: return false
+        if (expected <= 0 || actual <= 0 || kotlin.math.abs(expected - actual) > 3000L) return false
+        if (validIsrc(wanted.isrc) && validIsrc(candidate.isrc) && !sameIsrc(candidate, wanted)) return false
+        val original = cleanTitle(wanted.title)
+        val base = themeBase(original)
+        val found = themeBase(title)
+        val sameArtist = normalize(artist) == normalize(other)
+        val basesEqual = normalize(base) == normalize(found)
+        val simplifiedEqual = !basesEqual && simplifiedEquivalent(base, found)
+        if (sameArtist && base == original && found == title && !simplifiedEqual) return false
+        if (normalize(artist).isBlank() || normalize(base).isBlank() || (!basesEqual && !simplifiedEqual)) return false
+        if (!localizedArtistEquivalent(artist, other)) return false
+        return listOf(candidate.title, wanted.title).none {
+            versionMarkers(it).isNotEmpty() || protectedEdition.containsMatchIn(normalize(it)) ||
+                localizedEdition.containsMatchIn(it)
+        }
+    }
+
+    private fun matchRejection(candidate: Track, wanted: Track, allowTitleVariant: Boolean = true, alias: String? = null, report: ((String) -> Unit)? = null): String? {
         val artists = wanted.artists.map { normalize(it.name) }.filter { it.isNotEmpty() }.toSet()
         var title = cleanTitle(candidate.title)
         val isFile = AUDIO_EXTENSION.containsMatchIn(candidate.title)
@@ -1049,6 +1273,10 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val collaborationMatches = wantedParts.isNotEmpty() && candidateParts.isNotEmpty() &&
             (wantedGroups.any { it.size > 1 && candidateParts.containsAll(it) } ||
                 candidateGroups.any { it.size > 1 && wantedParts.containsAll(it) })
+        if (allowTitleVariant && !isFile && localizedMatch(candidate, wanted, title)) {
+            report?.invoke("localizedCreditOrArtist=true result=accepted")
+            return null
+        }
         if (artists.isNotEmpty() && !artistMatches && !collaborationMatches && !sameIsrc(candidate, wanted)) return "artist"
         if (isFile && fileArtist in artists) title = title.substringBeforeLast(" - ")
         if (versionMarkers(candidate.title) != versionMarkers(wanted.title)) return "version"
@@ -1058,7 +1286,11 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val actual = candidate.duration
         if (wantedTitle.isEmpty()) return "title"
         if (actualTitle != wantedTitle) {
-            if (!allowTitleVariant || !sameIsrc(candidate, wanted)) return "title"
+            if (!allowTitleVariant) return "title"
+            val cross = differentScripts(wantedTitle, actualTitle)
+            val linked = cross && candidate.isrc.isNullOrBlank() && alias != null &&
+                normalize(alias) == actualTitle && validIsrc(wanted.isrc)
+            if (!linked && !sameIsrc(candidate, wanted)) return "title"
             val delta = if (actual != null && expected != null && actual > 0 && expected > 0)
                 kotlin.math.abs(actual - expected) else null
             val reason = when {
@@ -1067,10 +1299,15 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                     protectedEdition.containsMatchIn(normalize(wanted.title)) -> "version"
                 !artistMatches && !collaborationMatches -> "artist"
                 delta == null || delta > 3000L -> "duration"
+                cross && (localizedEdition.containsMatchIn(candidate.title) ||
+                    localizedEdition.containsMatchIn(wanted.title)) -> "version"
+                cross && (wanted.artists.firstOrNull()?.name?.let { normalize(it) }
+                    != candidate.artists.firstOrNull()?.name?.let { normalize(it) }) -> "artist"
+                cross -> null
                 titleCore(wantedTitle).length < 4 || titleCore(wantedTitle) != titleCore(actualTitle) -> "title"
                 else -> null
             }
-            report?.invoke("wantedLength=${wantedTitle.length} actualLength=${actualTitle.length} " +
+            report?.invoke("crossScript=$cross viaAlias=$linked wantedLength=${wantedTitle.length} actualLength=${actualTitle.length} " +
                 "commonPrefix=${wantedTitle.commonPrefixWith(actualTitle).length} deltaMs=$delta result=${reason ?: "accepted"}")
             return reason
         }
