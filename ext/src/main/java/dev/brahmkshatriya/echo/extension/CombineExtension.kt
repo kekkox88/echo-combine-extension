@@ -210,7 +210,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.8-dev.3")
+            appendLine("Combine Diagnostic Report v1.0.8-dev.4")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -1221,6 +1221,13 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         return actual == aliasCompact + wantedCompact || actual == wantedCompact + aliasCompact
     }
 
+    // Some providers label an unidentified artist as "Unknown" instead of leaving it blank.
+    private val placeholderArtists = setOf(
+        "unknown", "unknown artist", "unknown artists", "no artist",
+        "artista sconosciuto", "artiste inconnu", "artista desconocido", "unbekannter kunstler"
+    )
+    private fun placeholderArtist(name: String) = normalize(name) in placeholderArtists
+
     // A bare native-script artist can differ from the Latin credit of the same act.
     // Accept that only when the metadata ISRC is valid, the candidate has no ISRC,
     // the credits use different scripts, and both durations are within three seconds.
@@ -1390,7 +1397,17 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         }
         val scriptCredit = allowTitleVariant && !isFile && wantedClean.isNotEmpty() &&
             normalize(title) == wantedClean && plainEdition && scriptArtistCompatible(wanted, candidate)
-        if (artists.isNotEmpty() && !artistMatches && !collaborationMatches && !sameIsrc(candidate, wanted) && !crossArtist && !scriptCredit) return "artist"
+        // An ISRC-verified alternate title can identify a candidate with no real artist credit.
+        // Accept this only for the exact alias title, no candidate ISRC, and a close duration.
+        val placeholderCandidate = candidate.artists.isEmpty() || candidate.artists.all { placeholderArtist(it.name) }
+        val wantedMs = wanted.duration
+        val candidateMs = candidate.duration
+        val aliasCredit = allowTitleVariant && !isFile && wantedClean.isNotEmpty() && plainEdition &&
+            placeholderCandidate && candidate.isrc.isNullOrBlank() && validIsrc(wanted.isrc) &&
+            aliasTitleMatches(alias, normalize(title), wantedClean) &&
+            wantedMs != null && candidateMs != null && wantedMs > 0 && candidateMs > 0 &&
+            kotlin.math.abs(wantedMs - candidateMs) <= 3000L
+        if (artists.isNotEmpty() && !artistMatches && !collaborationMatches && !sameIsrc(candidate, wanted) && !crossArtist && !scriptCredit && !aliasCredit) return "artist"
         if (isFile && fileArtist in artists) title = title.substringBeforeLast(" - ")
         if (versionMarkers(candidate.title) != versionMarkers(wanted.title)) return "version"
         val wantedTitle = normalize(cleanTitle(wanted.title))
@@ -1411,11 +1428,11 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 versionMarkers(candidate.title).isNotEmpty() ||
                     protectedEdition.containsMatchIn(normalize(candidate.title)) ||
                     protectedEdition.containsMatchIn(normalize(wanted.title)) -> "version"
-                !artistMatches && !collaborationMatches && !crossArtist -> "artist"
+                !artistMatches && !collaborationMatches && !crossArtist && !aliasCredit -> "artist"
                 delta == null || delta > 3000L -> "duration"
                 crossLike && (localizedEdition.containsMatchIn(candidate.title) ||
                     localizedEdition.containsMatchIn(wanted.title)) -> "version"
-                crossLike && !crossArtistCompatible(wanted, candidate) -> "artist"
+                crossLike && !crossArtistCompatible(wanted, candidate) && !aliasCredit -> "artist"
                 crossLike -> null
                 titleCore(wantedTitle).length < 4 || titleCore(wantedTitle) != titleCore(actualTitle) -> "title"
                 else -> null
