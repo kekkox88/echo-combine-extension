@@ -804,7 +804,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val allowAlias = !streamExt.id.equals("soundcloud", true)
         val localized = allowAlias && eastAsian.containsMatchIn(title) && validIsrc(metaTrack.isrc)
         var alias = verifiedAlias(metaTrack, streamExt.id)
-        val baseTitle = if (allowAlias) themeBase(title) else title
+        val baseTitle = if (allowAlias && eastAsian.containsMatchIn(title)) themeBase(title) else title
         val shortQuery = baseTitle.takeIf { it != title }.orEmpty()
         val latinArtist = if (allowAlias) bilingualName(artistName) else null
         val queries = listOf(
@@ -1106,6 +1106,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     )
 
     private fun bilingualName(name: String): String? {
+        if (!eastAsian.containsMatchIn(name)) return null
         val parts = bilingual.matchEntire(name.trim())?.groupValues ?: return null
         return parts[2].ifBlank { parts[3] }.trim().takeIf { it.count(Char::isLetter) >= 4 }
     }
@@ -1113,6 +1114,9 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     private fun localizedMatch(candidate: Track, wanted: Track, title: String): Boolean {
         val artist = wanted.artists.firstOrNull()?.name ?: return false
         val other = candidate.artists.firstOrNull()?.name ?: return false
+        // Preserve the existing matcher verbatim for pairs with no CJK metadata.
+        if (!eastAsian.containsMatchIn(wanted.title) && !eastAsian.containsMatchIn(candidate.title) &&
+            !eastAsian.containsMatchIn(artist) && !eastAsian.containsMatchIn(other)) return false
         val expected = wanted.duration ?: return false
         val actual = candidate.duration ?: return false
         if (expected <= 0 || actual <= 0 || kotlin.math.abs(expected - actual) > 3000L) return false
