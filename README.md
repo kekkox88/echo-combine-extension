@@ -12,14 +12,14 @@ Combine Extension is a music extension for [Echo][echo] that separates metadata 
 
 Combine supports up to **10 stream providers + 1 metadata provider**, for a total of **11 configurable providers**.
 
-**The metadata provider is not used as an audio provider.** Audio availability, subscriptions, authentication, and regional restrictions still depend on the selected providers.
+**The metadata provider can also be used as an audio provider.** Audio availability, subscriptions, authentication, and regional restrictions still depend on the selected providers.
 
 [Download stable][stable-download] · [DEV builds][dev-runs] · [Configuration](#configuration) · [Build from source](#build-from-source) · [Report an issue][issues]
 
 ## Features
 
 - Configurable metadata extension for browsing, search, albums, artists, playlists, and supported library actions.
-- Support for up to **10 stream providers + 1 metadata provider**.
+- Support for up to **10 stream providers + 1 metadata provider**; the metadata provider can also be selected as an audio provider.
 - One preferred audio provider and up to nine alternative audio providers.
 - Dynamic provider configuration with progressive slot visibility up to the 10th stream provider.
 - **Priority Mode**: search in priority order and stop at the first playable match.
@@ -98,12 +98,12 @@ Open **Echo → Settings → Extensions → Combine Extension**.
 
 Example configuration: **Spotify** (metadata) → **Deezer** (preferred audio) → **YouTube Music** → **SoundCloud** → additional audio providers.
 
-The provider order is configurable. Duplicate selections are ignored, and the metadata provider is excluded from audio choices. An unset slot or `None` ends the priority chain.
+The provider order is configurable. Duplicate selections are ignored. The metadata provider can also be chosen as an audio provider. An unset slot or `None` ends the priority chain.
 
 Additional stream provider slots appear progressively as previous slots are configured, up to the 10th stream provider.
 
 > [!IMPORTANT]
-> The metadata provider is separate from the 10 available stream provider slots.
+> When the metadata provider is also selected as audio, it occupies one of the 10 stream provider slots.
 
 ### Playback modes
 
