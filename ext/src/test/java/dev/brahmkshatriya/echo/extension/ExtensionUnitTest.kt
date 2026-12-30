@@ -1186,6 +1186,21 @@ class ExtensionUnitTest {
     }
 
     @Test
+    fun albumTrackWithoutArtistUsesAlbumArtistForMatching() = runTest {
+        val wanted = track("夜空", "Hoshi", "spotify-example").copy(isrc = "JPABC2400002", duration = 240500L,
+            album = Album("source", "夜空"))
+        val albumArtist = listOf(Artist("a", "星"))
+        val audio = AlbumProvider().apply {
+            searchFeed = listOf<Shelf>(Shelf.Lists.Items("albums", "Albums",
+                listOf(Album("correct", "夜空", artists = albumArtist)))).toFeed()
+            tracks = listOf(track("夜空", "", "album-track").copy(artists = emptyList(), duration = 242000L))
+        }
+        val combine = combine(settings(true), "metadata" to Provider(), "audio" to audio)
+        assertEquals("album-track", combine.loadTrack(wanted, false).servers.first().id)
+        assertEquals(listOf("correct"), audio.opened)
+    }
+
+    @Test
     fun diagnosticsClassifyDeferredDiscoveryMissAndSkipDuplicateCandidates() = runTest {
         val config = settings(true).apply {
             putBoolean(CombineExtension.KEY_DIAGNOSTICS, true)
@@ -1207,7 +1222,7 @@ class ExtensionUnitTest {
         } catch (_: IllegalArgumentException) { }
         client.getSettingItems()
         val report = config.getString("combine_diagnostic_report").orEmpty()
-        assertTrue(report, report.contains("Combine Diagnostic Report v1.0.8-dev.2"))
+        assertTrue(report, report.contains("Combine Diagnostic Report v1.0.8-dev.3"))
         assertTrue(report, report.contains("errors classified discovery not found"))
         assertTrue(report, report.contains("deferred search misses"))
         assertTrue(report, report.contains("search duplicate candidates skipped"))
