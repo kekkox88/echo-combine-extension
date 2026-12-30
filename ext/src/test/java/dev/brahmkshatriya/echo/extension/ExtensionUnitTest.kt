@@ -1103,6 +1103,95 @@ class ExtensionUnitTest {
     }
 
     @Test
+    fun crossLanguageAliasIsSharedWithOtherProviderWithoutIsrc() = runTest {
+        // Test case only: no title or ID is hardcoded in the matcher.
+        val wanted = track("カーテンコール", "Yuuri", "spotify:track:3vwgJifwUJHSy7BsvY6puE")
+            .copy(isrc = "JPABC2400001", duration = 243100L)
+        for (priority in listOf(true, false)) {
+            val primary = Provider().apply {
+                beforeSearch = {
+                    results = if (lastQuery == "カーテンコール Yuuri")
+                        listOf(wanted.copy(id = "deezer", title = "Curtain Call")) else emptyList()
+                }
+            }
+            val youtubeQueries = mutableListOf<String>()
+            val youtube = Provider().apply {
+                beforeSearch = {
+                    youtubeQueries.add(lastQuery.orEmpty())
+                    if (!priority && searches == 1) delay(100L)
+                    results = if (lastQuery == "Curtain Call Yuuri")
+                        listOf(wanted.copy(id = "ytm", title = "Curtain Call (カーテンコール)", isrc = null))
+                    else emptyList()
+                }
+            }
+            val config = settings(priority).apply { putString("stream_extension_1", "Youtube_music") }
+            val client = combine(config, "metadata" to Provider(), "audio" to primary, "Youtube_music" to youtube)
+            val loaded = client.loadTrack(wanted, false)
+            assertEquals("deezer", loaded.servers.first().id)
+            client.loadStreamableMedia(loaded.servers[1], false)
+            assertEquals("ytm", youtube.loadedStreamable?.id)
+            assertTrue("priority=$priority queries=$youtubeQueries", youtubeQueries.contains("Curtain Call Yuuri"))
+        }
+    }
+
+    @Test
+    fun crossLanguageAliasRequiresCompatibleArtistWithoutIsrc() = runTest {
+        val wanted = track("カーテンコール", "HongMaoBAND").copy(isrc = "JPABC2400001", duration = 243100L)
+        val primary = Provider(listOf(wanted.copy(id = "deezer", title = "Curtain Call",
+            artists = listOf(Artist("x", "红猫BAND")))))
+        val wrong = Provider(listOf(wanted.copy(id = "wrong", title = "Curtain Call",
+            artists = listOf(Artist("x", "Other Artist")), isrc = null))).apply {
+            beforeSearch = { results = if (lastQuery == "Curtain Call HongMaoBAND") listOf(
+                wanted.copy(id = "wrong", title = "Curtain Call", artists = listOf(Artist("x", "Other Artist")), isrc = null)
+            ) else emptyList() }
+        }
+        val config = settings(false).apply { putString("stream_extension_1", "Youtube_music") }
+        val first = combine(config, "metadata" to Provider(), "audio" to primary, "Youtube_music" to wrong)
+        assertEquals(listOf("deezer"), first.loadTrack(wanted, false).servers.map { it.id })
+
+        val right = Provider().apply {
+            beforeSearch = {
+                if (searches == 1) delay(50L)
+                results = if (lastQuery == "Curtain Call HongMaoBAND" || lastQuery == "カーテンコール HongMaoBAND")
+                    listOf(wanted.copy(id = "ytm", title = "Curtain Call",
+                        artists = listOf(Artist("x", "红猫BAND")), isrc = null))
+                else emptyList()
+            }
+        }
+        val second = combine(config, "metadata" to Provider(), "audio" to primary, "Youtube_music" to right)
+        val loaded = second.loadTrack(wanted, false)
+        assertEquals("ytm", loaded.servers[1].id)
+    }
+
+    @Test
+    fun diagnosticsClassifyDeferredDiscoveryMissAndSkipDuplicateCandidates() = runTest {
+        val config = settings(true).apply {
+            putBoolean(CombineExtension.KEY_DIAGNOSTICS, true)
+            putString("stream_extension_1", "Youtube_music")
+        }
+        val wanted = track().copy(album = Album("source", "Soundtrack"))
+        val audio = Provider(listOf(track(id = "preferred")))
+        val other = Provider().apply {
+            beforeSearch = {
+                results = List(2) { track("Other", "Eminem", "dup") }
+                searchFeed = listOf<Shelf>(Shelf.Lists.Tracks("tracks", "Tracks", List(2) { track("Other", "Eminem", "dup") })).toFeed()
+            }
+        }
+        val client = combine(config, "metadata" to Provider(), "audio" to audio, "Youtube_music" to other)
+        val selected = client.loadTrack(wanted, false).servers[1]
+        try {
+            client.loadStreamableMedia(selected, false)
+            fail("Expected deferred discovery miss")
+        } catch (_: IllegalArgumentException) { }
+        client.getSettingItems()
+        val report = config.getString("combine_diagnostic_report").orEmpty()
+        assertTrue(report, report.contains("Combine Diagnostic Report v1.0.8-dev.1"))
+        assertTrue(report, report.contains("errors classified discovery not found"))
+        assertTrue(report, report.contains("deferred search misses"))
+        assertTrue(report, report.contains("search duplicate candidates skipped"))
+    }
+
+    @Test
     fun metadataStreamsAreNeverReturnedEvenWhenAudioFails() = runTest {
         for (firstAvailable in listOf(false, true)) {
             val metadata = Provider()
