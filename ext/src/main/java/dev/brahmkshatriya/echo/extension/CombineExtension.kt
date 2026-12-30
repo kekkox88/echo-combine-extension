@@ -210,7 +210,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.8")
+            appendLine("Combine Diagnostic Report v1.0.9-dev.1")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -738,6 +738,14 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     internal open fun discoveryTimeNanos(): Long = System.nanoTime()
 
     private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>? = null, deferred: Boolean = false, classic: Boolean = false): Track? {
+        // The metadata provider is also the audio provider: reuse its native streams.
+        // The track from the link already has playable streams; a new search can pick another stream.
+        if (!deferred && streamExt.id == getMetadataExtension().id && metaTrack.servers.isNotEmpty()) {
+            count("native stream reuse provider=${streamExt.id}")
+            trace("search NATIVE_REUSE provider=${streamExt.id} servers=${metaTrack.servers.size}")
+            diagnostics?.let { list -> synchronized(list) { list.add("[${streamExt.name}] Reused native metadata streams") } }
+            return wrapStreams(metaTrack.copy(streamables = metaTrack.servers), metaTrack, streamExt.id, streamExt.name)
+        }
         val key = SearchKey(streamExt, settings.getString(KEY_METADATA_EXT), metaTrack.id, normalize(cleanTitle(metaTrack.title)),
             metaTrack.artists.map { normalize(it.name) }.sorted(), metaTrack.duration.toString(),
             metaTrack.isrc.orEmpty().replace("-", "").trim().uppercase(Locale.ROOT), isDownload)

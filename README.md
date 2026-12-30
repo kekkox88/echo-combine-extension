@@ -148,6 +148,8 @@ Since v1.0.7, CJK metadata can also use validated localized title aliases, alter
 
 Since v1.0.8, ISRC-verified alternate titles learned from one audio provider are shared with the next providers. A provider without ISRC can use that alias, alone or paired with the original title, when artist, duration and version checks also pass. Cross-script artist spellings must be verified equivalent; a bare native-script artist credit can match the Latin credit of the same act only with an exact title, no candidate ISRC, and a duration within three seconds. Album tracks without an artist credit use the album artist for matching. A candidate credited only as `Unknown` (or with no artist) can match an ISRC-verified alternate title when it has no ISRC and its duration is within three seconds. Deferred searches skip album exploration in the last two seconds of the discovery window, and already rejected duplicate candidates are not evaluated again until a new alias is available.
 
+Since v1.0.9, when the metadata provider is also configured as an audio provider, Combine reuses the native streams already present on the metadata track instead of searching the provider again. This keeps the streams resolved from an opened link. Other audio providers still use the normal search.
+
 Matching is based on provider metadata and cannot guarantee the recording behind a stream is correctly labeled.
 
 ## Playback fallback and limitations
@@ -182,7 +184,7 @@ Actual audio formats depend on the provider. A provider may return audio that di
 
 Enable **Diagnostic Mode (DEV)** in Combine settings to record selected providers, search queries, tabs, pages, matching candidates, album attempts, and stream results. When no playable streams are found, these details can appear in Echo's error report.
 
-The report distinguishes cache waits (`CACHE_WAIT`) from waits for a Classic search slot (`SLOT_WAIT`). `ISRC_TITLE` records title comparison details for matching recording codes. `LOCALIZED_DISCOVERY`, `LOCALIZED_MATCH`, `LOCALIZED_ARTIST_ALIAS` and `LOCALIZED_ARTIST_QUERY` report localized discovery and matching. `ALIAS_SHARED` reports an alternate title shared between providers. `REJECT` lines include the candidate title, artists, and duration. Discovery failures are classified as `discovery not found` or `configuration`, and deferred search misses are counted separately. Classic Mode waits for all configured searches, so slow providers can still delay results.
+The report distinguishes cache waits (`CACHE_WAIT`) from waits for a Classic search slot (`SLOT_WAIT`). `ISRC_TITLE` records title comparison details for matching recording codes. `LOCALIZED_DISCOVERY`, `LOCALIZED_MATCH`, `LOCALIZED_ARTIST_ALIAS` and `LOCALIZED_ARTIST_QUERY` report localized discovery and matching. `ALIAS_SHARED` reports an alternate title shared between providers. `REJECT` lines include the candidate title, artists, and duration. Discovery failures are classified as `discovery not found` or `configuration`, and deferred search misses are counted separately. `NATIVE_REUSE` reports a metadata track whose native streams were reused without a new search. Classic Mode waits for all configured searches, so slow providers can still delay results.
 
 Open Diagnostic Report to select and copy recent diagnostic logs. Reopen settings to refresh the report.
 

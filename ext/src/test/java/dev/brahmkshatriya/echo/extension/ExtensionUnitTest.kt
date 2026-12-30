@@ -890,7 +890,10 @@ class ExtensionUnitTest {
     fun metadataCanBeSelectedAsAudioViaLegacyOrPrioritySettings() = runTest {
         for (legacy in listOf(false, true)) {
             for (firstAvailable in listOf(false, true)) {
-                val metadata = Provider(listOf(track(id = "metadata-track")))
+                // Metadata track has no native streams, so the metadata provider is used via search.
+                val metadata = Provider(listOf(track(id = "metadata-track"))).apply {
+                    unplayableIds = setOf("Evil Deeds")
+                }
                 val audio = Provider(listOf(track(id = "audio-track")))
                 val config = settings(firstAvailable).apply {
                     if (legacy) putStringSet("stream_extension", setOf("metadata", "audio"))
@@ -1273,10 +1276,44 @@ class ExtensionUnitTest {
         } catch (_: IllegalArgumentException) { }
         client.getSettingItems()
         val report = config.getString("combine_diagnostic_report").orEmpty()
-        assertTrue(report, report.contains("Combine Diagnostic Report v1.0.8"))
+        assertTrue(report, report.contains("Combine Diagnostic Report v1.0.9-dev.1"))
         assertTrue(report, report.contains("errors classified discovery not found"))
         assertTrue(report, report.contains("deferred search misses"))
         assertTrue(report, report.contains("search duplicate candidates skipped"))
+    }
+
+    @Test
+    fun metadataProviderReusesNativeStreamsWithoutSearch() = runTest {
+        for (priority in listOf(false, true)) {
+            val metadata = Provider()
+            val config = settings(priority).apply {
+                putString(CombineExtension.KEY_METADATA_EXT, "soundcloud")
+                putString(CombineExtension.KEY_STREAM_EXT, "soundcloud")
+            }
+            val combine = combine(config, "soundcloud" to metadata)
+            val loaded = combine.loadTrack(track(), false)
+            assertEquals(0, metadata.searches)
+            val server = loaded.servers.single()
+            assertEquals("Evil Deeds", server.id)
+            assertTrue(server.extras.containsKey("stream_ext_id"))
+            combine.loadStreamableMedia(server, false)
+            assertEquals("Evil Deeds", metadata.loadedStreamable?.id)
+            assertEquals("original", metadata.loadedStreamable?.extras?.get("token"))
+        }
+    }
+
+    @Test
+    fun metadataProviderWithoutNativeStreamsStillSearches() = runTest {
+        for (priority in listOf(false, true)) {
+            val metadata = Provider().apply { unplayableIds = setOf("Evil Deeds") }
+            val config = settings(priority).apply {
+                putString(CombineExtension.KEY_METADATA_EXT, "soundcloud")
+                putString(CombineExtension.KEY_STREAM_EXT, "soundcloud")
+            }
+            val combine = combine(config, "soundcloud" to metadata)
+            assertTrue(combine.loadTrack(track(), false).streamables.isEmpty())
+            assertTrue(metadata.searches > 0)
+        }
     }
 
     @Test
