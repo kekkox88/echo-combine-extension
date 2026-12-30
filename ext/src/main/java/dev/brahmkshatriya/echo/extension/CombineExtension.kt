@@ -210,7 +210,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.8-dev.2")
+            appendLine("Combine Diagnostic Report v1.0.8-dev.3")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -925,7 +925,10 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                         sameIsrc(candidate, metaTrack) -> "same"
                         else -> "differentOrInvalid"
                     }
-                    trace("search REJECT provider=${streamExt.id} phase=$phase candidate=${index + 1} reason=$reason isrc=$code")
+                    val detail = "title='${candidate.title.replace(Regex("[\\r\\n]"), " ").take(80)}' " +
+                        "artists=${candidate.artists.joinToString("|") { it.name.replace(Regex("[\\r\\n]"), " ").take(40) }} " +
+                        "duration=${candidate.duration ?: -1}"
+                    trace("search REJECT provider=${streamExt.id} phase=$phase candidate=${index + 1} reason=$reason isrc=$code $detail")
                 }
                 false
             }
@@ -1068,7 +1071,12 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                     for (pageNumber in 0 until 3) {
                         if (!canExplore()) return null
                         val page = diagnose("Load album track page") { paged.loadPage(cursor) } ?: break
-                        val matches = rankedMatches(page.data, "album")
+                        // Album track lists can omit the artist when the whole album has one artist.
+                        val albumArtists = loadedAlbum.artists
+                        val pageTracks = if (albumArtists.isEmpty()) page.data else page.data.map { candidate ->
+                            if (candidate.artists.isEmpty()) candidate.copy(artists = albumArtists) else candidate
+                        }
+                        val matches = rankedMatches(pageTracks, "album")
                         note("Album page ${pageNumber + 1}: tracks=${page.data.size}, matched=${matches.size}")
                         for (candidate in matches) {
                             if (!seenTracks.add(candidate.id)) continue
