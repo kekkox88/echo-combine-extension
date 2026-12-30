@@ -210,7 +210,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.8-dev.4")
+            appendLine("Combine Diagnostic Report v1.0.8-dev.5")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -263,8 +263,8 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val extIds = extensions.map { it.id }
         val extNames = extensions.map { it.name }
 
-        val metadataId = if (extensions.isEmpty()) null else getMetadataExtension().id
-        val streamExtensions = extensions.filter { it.id != metadataId }
+        // The metadata provider can also be used as an audio provider.
+        val streamExtensions = extensions
         val altIds = listOf("none") + streamExtensions.map { it.id }
         val altNames = listOf(Localization.text("None")) + streamExtensions.map { it.name }
 
@@ -355,8 +355,8 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     }
 
     private suspend fun getStreamExtensions(): List<MusicExtension> {
-        val metaExt = getMetadataExtension()
-        val exts = awaitExtensions().filter { it.id != metaExt.id }
+        // The metadata provider is allowed here when the user selected it for audio.
+        val exts = awaitExtensions()
         val result = mutableListOf<MusicExtension>()
 
         fun findExt(id: String?): MusicExtension? {
