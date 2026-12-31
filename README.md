@@ -1,15 +1,9 @@
 # Nalivy Combine (fork)
 
-Fork of [Combine Extension](https://github.com/thenewgessiko/echo-combine-extension) v1.0.6 by kekkox88.
+Fork of [Combine Extension](https://github.com/thenewgessiko/echo-combine-extension) by kekkox88.
 It has its own extension id (`nalivy_combine`) and can live next to the official Combine.
-
-**New: Podcasts from Nalivy Podcast in Home and Search** (settings, default ON).
-
-- Home: the music home gets the Nalivy Podcast shelves (followed shows, popular shows) after the music (or before, with "Podcasts at the top of Home").
-- Search: a "Podcast" shelf with the Nalivy Podcast results (iTunes directory, or the show of an RSS URL) is added after the music results of the default tab.
-- Podcast shows and episodes are routed to Nalivy Podcast: show page, episodes, direct RSS audio, follow/unfollow. Audio providers are not asked for episodes.
-- Nalivy Podcast (extension id `nalivy_podcast`) must be installed and enabled. If it is missing or slow (4 s limit), Home and Search stay music only.
-- Search hides Spotify podcasts (shows `Album.Type.Show`, episodes `Track.Type.Podcast`, `spotify:show:` / `spotify:episode:` items) that cannot play in Combine; shelves left empty disappear.
+Podcasts are handled by Nalivy Core, not by this extension.
+Upstream v1.0.9 matching improvements are included: native metadata stream reuse, metadata provider as audio provider, shared ISRC aliases, multilingual matching, album artist fallback and Unknown-artist alias matching.
 
 **Quality first: play FLAC from another provider** (setting, default ON).
 
@@ -35,14 +29,14 @@ Combine Extension is a music extension for [Echo][echo] that separates metadata 
 
 Combine supports up to **10 stream providers + 1 metadata provider**, for a total of **11 configurable providers**.
 
-**The metadata provider is not used as an audio provider.** Audio availability, subscriptions, authentication, and regional restrictions still depend on the selected providers.
+**The metadata provider can also be used as an audio provider.** Audio availability, subscriptions, authentication, and regional restrictions still depend on the selected providers.
 
 [Download stable][stable-download] · [DEV builds][dev-runs] · [Configuration](#configuration) · [Build from source](#build-from-source) · [Report an issue][issues]
 
 ## Features
 
 - Configurable metadata extension for browsing, search, albums, artists, playlists, and supported library actions.
-- Support for up to **10 stream providers + 1 metadata provider**.
+- Support for up to **10 stream providers + 1 metadata provider**; the metadata provider can also be selected as an audio provider.
 - One preferred audio provider and up to nine alternative audio providers.
 - Dynamic provider configuration with progressive slot visibility up to the 10th stream provider.
 - **Priority Mode**: search in priority order and stop at the first playable match.
@@ -121,12 +115,12 @@ Open **Echo → Settings → Extensions → Combine Extension**.
 
 Example configuration: **Spotify** (metadata) → **Deezer** (preferred audio) → **YouTube Music** → **SoundCloud** → additional audio providers.
 
-The provider order is configurable. Duplicate selections are ignored, and the metadata provider is excluded from audio choices. An unset slot or `None` ends the priority chain.
+The provider order is configurable. Duplicate selections are ignored. The metadata provider can also be chosen as an audio provider. An unset slot or `None` ends the priority chain.
 
 Additional stream provider slots appear progressively as previous slots are configured, up to the 10th stream provider.
 
 > [!IMPORTANT]
-> The metadata provider is separate from the 10 available stream provider slots.
+> When the metadata provider is also selected as audio, it occupies one of the 10 stream provider slots.
 
 ### Playback modes
 
@@ -167,6 +161,12 @@ Combine compares normalized complete titles and artist names. Matching ignores c
 
 Since v1.0.6, Combine can accept differences in spacing or recognized credits when a valid ISRC matches, artists are compatible and both durations are within three seconds. This exception excludes SoundCloud and protected version labels.
 
+Since v1.0.7, CJK metadata can also use validated localized title aliases, alternate artist spellings, traditional/simplified Chinese normalization, and recognized trailing anime/theme credits. Localized matches require compatible artist and title evidence, durations within three seconds, no conflicting valid ISRCs, and no protected version labels. Cross-script title aliases require a verified ISRC; the existing Latin-only matching rules and SoundCloud safeguards remain unchanged. Android ICU transliteration is available on API 29+; older devices retain the supported matching rules without that conversion. Localized discovery can try extra queries within the existing provider deadline, but unavailable recordings are not substituted with different editions.
+
+Since v1.0.8, ISRC-verified alternate titles learned from one audio provider are shared with the next providers. A provider without ISRC can use that alias, alone or paired with the original title, when artist, duration and version checks also pass. Cross-script artist spellings must be verified equivalent; a bare native-script artist credit can match the Latin credit of the same act only with an exact title, no candidate ISRC, and a duration within three seconds. Album tracks without an artist credit use the album artist for matching. A candidate credited only as `Unknown` (or with no artist) can match an ISRC-verified alternate title when it has no ISRC and its duration is within three seconds. Deferred searches skip album exploration in the last two seconds of the discovery window, and already rejected duplicate candidates are not evaluated again until a new alias is available.
+
+Since v1.0.9, when the metadata provider is also configured as an audio provider, Combine reuses the native streams already present on the metadata track instead of searching the provider again. This keeps the streams resolved from an opened link. Other audio providers still use the normal search.
+
 Matching is based on provider metadata and cannot guarantee the recording behind a stream is correctly labeled.
 
 ## Playback fallback and limitations
@@ -201,7 +201,7 @@ Actual audio formats depend on the provider. A provider may return audio that di
 
 Enable **Diagnostic Mode (DEV)** in Combine settings to record selected providers, search queries, tabs, pages, matching candidates, album attempts, and stream results. When no playable streams are found, these details can appear in Echo's error report.
 
-The report distinguishes cache waits (`CACHE_WAIT`) from waits for a Classic search slot (`SLOT_WAIT`). `ISRC_TITLE` records title comparison details for matching recording codes. Classic Mode waits for all configured searches, so slow providers can still delay results.
+The report distinguishes cache waits (`CACHE_WAIT`) from waits for a Classic search slot (`SLOT_WAIT`). `ISRC_TITLE` records title comparison details for matching recording codes. `LOCALIZED_DISCOVERY`, `LOCALIZED_MATCH`, `LOCALIZED_ARTIST_ALIAS` and `LOCALIZED_ARTIST_QUERY` report localized discovery and matching. `ALIAS_SHARED` reports an alternate title shared between providers. `REJECT` lines include the candidate title, artists, and duration. Discovery failures are classified as `discovery not found` or `configuration`, and deferred search misses are counted separately. `NATIVE_REUSE` reports a metadata track whose native streams were reused without a new search. Classic Mode waits for all configured searches, so slow providers can still delay results.
 
 Open Diagnostic Report to select and copy recent diagnostic logs. Reopen settings to refresh the report.
 
@@ -266,7 +266,7 @@ Local debug builds use Android's debug signing configuration. Signing keys can d
 | [`test.yml`](.github/workflows/test.yml) — **tests** | Manual run | Additional checks and extension JAR build. |
 | [`autoassign.yml`](.github/workflows/autoassign.yml) | New/reopened issues and pull requests | Assign unassigned items according to repository configuration. |
 
-**Release publication is manual:** download the stable workflow artifact, extract its `.eapk`, then create a GitHub Release (for example `v1.0.6`) targeting `main` and attach the `.eapk` asset. The workflow does not automatically publish GitHub Releases.
+**Release publication is manual:** download the stable workflow artifact, extract its `.eapk`, then create a GitHub Release (for example `v1.0.9`) targeting `main` and attach the `.eapk` asset. The workflow does not automatically publish GitHub Releases.
 
 ## Credits
 
