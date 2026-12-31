@@ -823,6 +823,8 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         metadata?.duration?.takeIf { it > 0 && extras["nc_durationMs"].isNullOrBlank() }?.let { extras["nc_durationMs"] = it.toString() }
         if (budgetMs != null) extras["nc_budget_ms"] = budgetMs.toString()
         if (losslessOnly) extras["nc_lossless_only"] = "true"
+        // Combine runs its own quality-first pass across providers: tell Core to skip its second HQ probe.
+        extras["nc_quality_first"] = "false"
         return stream.copy(extras = extras)
     }
 
