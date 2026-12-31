@@ -228,7 +228,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Nalivy Combine Diagnostic Report v1.2.4")
+            appendLine("Nalivy Combine Diagnostic Report v1.3.0")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -455,11 +455,18 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun isUnreachablePodcast(item: EchoMediaItem): Boolean = when (item) {
         is Album -> item.type == Album.Type.Show || item.id.startsWith("spotify:show:")
-        is Playlist -> item.id.startsWith("spotify:show:") ||
+        is Playlist -> item.id.startsWith("spotify:show:") || item.id.startsWith("show:") ||
+            item.extras["feed"]?.startsWith("http") == true ||
             item.extras["type"].equals("show", true) || item.extras["type"].equals("podcast", true)
-        is Track -> item.type == Track.Type.Podcast || item.id.startsWith("spotify:episode:")
+        is Track -> isPodcastTrack(item)
         else -> false
     }
+
+    // Podcast episodes are not songs: Nalivy Core exposes RSS shows as Playlist (show:...)
+    // and episodes as Track (ep:...). They must never be used as audio matches.
+    private fun isPodcastTrack(track: Track): Boolean =
+        track.type == Track.Type.Podcast || track.id.startsWith("spotify:episode:") ||
+            track.id.startsWith("ep:") || track.extras["enc"]?.startsWith("http") == true
 
     private fun withoutUnreachablePodcastShelf(shelf: Shelf): Shelf? = when (shelf) {
         is Shelf.Lists.Items -> {
@@ -605,16 +612,16 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 trace("deferred search MISS provider=${provider.id} title=${metadata.title}")
             }
             require(found.isNotEmpty()) { "Combine: '${provider.name}' could not find '${metadata.title}'." }
-            return loadProviderSources(provider, found, isDownload)
+            return loadProviderSources(provider, found, isDownload, metadata)
         }
         val matchTrack = streamable.extras[MATCH_TRACK]?.let { encoded ->
             tryProvider { Json.decodeFromString<Track>(encoded) }
         }
         streamable.extras[PROVIDER_STREAMS]?.let { encoded ->
-            val loaded = loadProviderSources(provider, Json.decodeFromString<List<Streamable>>(encoded), isDownload)
+            val loaded = loadProviderSources(provider, Json.decodeFromString<List<Streamable>>(encoded), isDownload, matchTrack)
             return preferLosslessMedia(matchTrack, provider, extensions, isDownload, loaded)
         }
-        val nativeStream = unwrapStream(streamable)
+        val nativeStream = enrichForProvider(unwrapStream(streamable), matchTrack)
         val primaryFailure = try {
             val loaded = extensions[index].client<TrackClient>().loadStreamableMedia(nativeStream, isDownload)
             return preferLosslessMedia(matchTrack, provider, extensions, isDownload, loaded)
@@ -628,7 +635,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 val matched = findTrackInStreamExtension(matchTrack, extension, isDownload) ?: continue
                 for (candidate in matched.servers.sortedByDescending { it.quality }) {
                     val media = tryProvider {
-                        extension.client<TrackClient>().loadStreamableMedia(unwrapStream(candidate), isDownload)
+                        extension.client<TrackClient>().loadStreamableMedia(enrichForProvider(unwrapStream(candidate), matchTrack), isDownload)
                     }
                     if (media != null) return media
                 }
@@ -705,7 +712,10 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         for (candidate in matched.servers.sortedByDescending { it.quality }) {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val media = tryProvider {
-                ext.client<TrackClient>().loadStreamableMedia(unwrapStream(candidate), isDownload)
+                ext.client<TrackClient>().loadStreamableMedia(
+                    enrichForProvider(unwrapStream(candidate), metadata, PROBE_PROVIDER_MS, losslessOnly = true),
+                    isDownload
+                )
             } ?: continue
             if (mediaTier(media) == AudioTier.LOSSLESS) return media
         }
@@ -742,7 +752,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     }
 
     private suspend fun loadProviderSources(
-        provider: MusicExtension, streams: List<Streamable>, isDownload: Boolean
+        provider: MusicExtension, streams: List<Streamable>, isDownload: Boolean, metadata: Track? = null
     ): Streamable.Media {
         val client = provider.client<TrackClient>()
         val started = System.nanoTime()
@@ -750,7 +760,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         try {
             var firstFailure: Exception? = null
             val media = streams.sortedByDescending { it.quality }.mapNotNull { stream ->
-                val native = unwrapStream(stream)
+                val native = enrichForProvider(unwrapStream(stream), metadata)
                 val sourceStarted = System.nanoTime()
                 trace("native START provider=${provider.id} quality=${native.quality} title=${native.title}")
                 val loaded = try {
@@ -797,12 +807,31 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         }
     }
 
+    private val isCoreStream: (Streamable) -> Boolean = { stream ->
+        stream.id.startsWith("nalivy-stream:") || stream.extras.containsKey("nc_title")
+    }
+
+    // Nalivy Core reads ISRC, album and duration from the stream extras. Handing them over
+    // lets Core match the exact recording, and lets a probe ask for a short FLAC-only race.
+    private fun enrichForProvider(
+        stream: Streamable, metadata: Track?, budgetMs: Long? = null, losslessOnly: Boolean = false
+    ): Streamable {
+        if (!isCoreStream(stream)) return stream
+        val extras = stream.extras.toMutableMap()
+        metadata?.isrc?.takeIf { it.isNotBlank() && extras["nc_isrc"].isNullOrBlank() }?.let { extras["nc_isrc"] = it }
+        metadata?.album?.title?.takeIf { it.isNotBlank() && extras["nc_album"].isNullOrBlank() }?.let { extras["nc_album"] = it }
+        metadata?.duration?.takeIf { it > 0 && extras["nc_durationMs"].isNullOrBlank() }?.let { extras["nc_durationMs"] = it.toString() }
+        if (budgetMs != null) extras["nc_budget_ms"] = budgetMs.toString()
+        if (losslessOnly) extras["nc_lossless_only"] = "true"
+        return stream.copy(extras = extras)
+    }
+
     private fun unwrapStream(stream: Streamable): Streamable = stream.extras[ORIGINAL_STREAM]?.let {
         Json.decodeFromString<Streamable>(it)
     } ?: stream.copy(extras = stream.extras - STREAM_EXT_ID)
 
     private fun wrapStreams(loaded: Track, metadata: Track, extensionId: String, providerName: String): Track {
-        val matchData = Json.encodeToString(Track(metadata.id, metadata.title, artists = metadata.artists, duration = metadata.duration, isrc = metadata.isrc))
+        val matchData = Json.encodeToString(Track(metadata.id, metadata.title, artists = metadata.artists, duration = metadata.duration, isrc = metadata.isrc, album = metadata.album))
         return loaded.copy(streamables = loaded.streamables.map { stream ->
             stream.copy(
                 title = providerName + (stream.title?.takeIf { it.isNotBlank() }?.let { " ☆ $it" } ?: ""),
@@ -1081,6 +1110,10 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         fun rankedMatches(tracks: List<Track>, phase: String): List<Track> {
             val reasons = mutableMapOf<String, Int>()
             val accepted = tracks.filterIndexed { index, candidate ->
+                if (isPodcastTrack(candidate)) {
+                    count("matching podcast candidates skipped")
+                    return@filterIndexed false
+                }
                 val reason = matchRejection(candidate, metaTrack, allowTitleVariant = allowAlias, alias = alias) { difference ->
                     val event = if (difference.startsWith("localizedCredit")) "LOCALIZED_MATCH" else "ISRC_TITLE"
                     trace("search $event provider=${streamExt.id} phase=$phase candidate=${index + 1} $difference")

@@ -1278,7 +1278,7 @@ class ExtensionUnitTest {
         } catch (_: IllegalArgumentException) { }
         client.getSettingItems()
         val report = config.getString("combine_diagnostic_report").orEmpty()
-        assertTrue(report, report.contains("Nalivy Combine Diagnostic Report v1.2.4"))
+        assertTrue(report, report.contains("Nalivy Combine Diagnostic Report v1.3.0"))
         assertTrue(report, report.contains("errors classified discovery not found"))
         assertTrue(report, report.contains("deferred search misses"))
         assertTrue(report, report.contains("search duplicate candidates skipped"))
@@ -1414,5 +1414,81 @@ class ExtensionUnitTest {
             assertTrue(result.streamables.isEmpty())
             assertEquals(0, metadata.streamLoads)
         }
+    }
+
+    @Test
+    fun corePodcastCandidatesAreNeverUsedAsSongs() = runTest {
+        val wanted = track("Evil Deeds", "Eminem")
+        val podcast = Track("ep:abc", "Evil Deeds", type = Track.Type.Podcast,
+            artists = listOf(Artist("a", "Eminem")), extras = mapOf("enc" to "https://cdn.test/ep.mp3"))
+        val song = track(id = "song")
+        val audio = Provider(listOf(podcast, song))
+        val combine = combine(settings(true), "metadata" to Provider(), "audio" to audio)
+        assertEquals("song", combine.loadTrack(wanted, false).servers.single().id)
+        assertEquals(1, audio.trackLoads)
+    }
+
+    @Test
+    fun metadataFeedDropsCorePodcastShelves() = runTest {
+        val metadata = Provider().apply {
+            searchFeed = listOf(
+                Shelf.Lists.Items("shows", "Podcast", listOf(
+                    Playlist("show:abc", "Show", isEditable = false, extras = mapOf("feed" to "https://feed.test/rss"))
+                )),
+                Shelf.Lists.Tracks("eps", "Episodes", listOf(
+                    Track("ep:abc", "Ep", type = Track.Type.Podcast),
+                    Track("song", "Evil Deeds")
+                ))
+            ).toFeed()
+        }
+        val combine = combine(settings(), "metadata" to metadata)
+        val page = combine.loadSearchFeed("Evil Deeds").getPagedData(null).pagedData.loadPage(null)
+        assertTrue(page.data.none { it is Shelf.Lists.Items })
+        val tracks = page.data.filterIsInstance<Shelf.Lists.Tracks>().flatMap { it.list }
+        assertEquals(listOf("song"), tracks.map { it.id })
+    }
+
+    @Test
+    fun coreStreamsGetCombineMetadataWithoutProbeHints() = runTest {
+        val wanted = track("Evil Deeds", "Eminem").copy(
+            duration = 161219L, isrc = "USAT22606582", album = Album("src", "Encore"))
+        val coreStream = Streamable.server("nalivy-stream:abc", 100, "nalivy-stream:abc",
+            mapOf("nc_title" to "Evil Deeds", "nc_artist" to "Eminem"))
+        val audio = Provider(listOf(track(id = "core-track"))).apply { streams = listOf(coreStream) }
+        val combine = combine(settings(), "metadata" to Provider(), "audio" to audio)
+        val loaded = combine.loadTrack(wanted, false)
+        combine.loadStreamableMedia(loaded.servers.single(), false)
+        val native = audio.loadedStreamable!!
+        assertEquals("USAT22606582", native.extras["nc_isrc"])
+        assertEquals("Encore", native.extras["nc_album"])
+        assertEquals("161219", native.extras["nc_durationMs"])
+        assertFalse(native.extras.containsKey("nc_budget_ms"))
+        assertFalse(native.extras.containsKey("nc_lossless_only"))
+    }
+
+    @Test
+    fun qualityProbeHintsCoreForShortFlacOnlyRace() = runTest {
+        val wanted = track("Evil Deeds", "Eminem").copy(
+            duration = 161219L, isrc = "USAT22606582")
+        val audio = Provider(listOf(track(id = "preferred"))).apply {
+            mediaTitle = "Nalivy Core · aac"
+            mediaQuality = 60
+        }
+        val coreStream = Streamable.server("nalivy-stream:probe", 100, "nalivy-stream:probe",
+            mapOf("nc_title" to "Evil Deeds", "nc_artist" to "Eminem"))
+        val backup = Provider(listOf(track(id = "backup"))).apply {
+            streams = listOf(coreStream)
+            mediaTitle = "Nalivy Core · flac"
+            mediaQuality = 100
+        }
+        val config = settings(true).apply { putString("stream_extension_1", "backup") }
+        val combine = combine(config, "metadata" to Provider(), "audio" to audio, "backup" to backup)
+        val loaded = combine.loadTrack(wanted, false)
+        val media = combine.loadStreamableMedia(loaded.servers.first(), false) as Streamable.Media.Server
+        assertEquals("https://test/nalivy-stream:probe", (media.sources.single() as Streamable.Source.Http).request.url)
+        val probe = backup.loadedStreamable!!
+        assertEquals("true", probe.extras["nc_lossless_only"])
+        assertEquals("6000", probe.extras["nc_budget_ms"])
+        assertEquals("USAT22606582", probe.extras["nc_isrc"])
     }
 }

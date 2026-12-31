@@ -5,6 +5,13 @@ It has its own extension id (`nalivy_combine`) and can live next to the official
 Podcasts are handled by Nalivy Core, not by this extension.
 Upstream v1.0.9 matching improvements are included: native metadata stream reuse, metadata provider as audio provider, shared ISRC aliases, multilingual matching, album artist fallback and Unknown-artist alias matching.
 
+**Nalivy Core synergy (v1.3.0):**
+
+- Nalivy Core RSS podcasts (`show:...` shows, `ep:...` episodes) are filtered from metadata search like Spotify podcasts, and podcast episodes are never used as song matches.
+- Native Core streams receive the track ISRC, album and duration, so Core matches the exact recording.
+- Quality-first probes ask Core for a 6 s FLAC-only race (`nc_budget_ms`, `nc_lossless_only`): HQ lanes only, no lossy reserve, no lossy rescue.
+- The match data keeps the album, so deferred and priority searches pass it to Core.
+
 **Quality first: play FLAC from another provider** (setting, default ON).
 
 - Priority Mode and Classic Mode: when the provider that answers gives lossy audio (AAC, MP3, Opus), Combine asks the other configured providers for FLAC and plays it if one has it.
